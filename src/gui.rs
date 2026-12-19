@@ -6,8 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, InputEventKind, InputOrigin, MouseInputEvent, ProcessSnap,
-    SharedContext, SpikeEvent, SpikeKind, HISTORY_LEN,
+    format_bytes_per_sec, get_tick_ms, localize_sentinel, GuiOptions, InputEventKind, InputOrigin,
+    Lang, MouseInputEvent, ProcessSnap, SharedContext, SpikeEvent, SpikeKind, ViewTab,
+    HISTORY_LEN,
 };
 
 type BOOL = i32;
@@ -58,6 +59,7 @@ const CLR_ACCENT_RED_TEXT: u32 = rgb(255, 123, 114); // #FF7B72
 const CLR_ACCENT_PURPLE: u32 = rgb(163, 113, 247); // #A371F7
 const CLR_ACCENT_PURPLE_TEXT: u32 = rgb(210, 168, 255); // #D2A8FF
 const CLR_ACCENT_BLUE: u32 = rgb(88, 166, 255); // #58A6FF
+const CLR_ACCENT_BLUE_HOT: u32 = rgb(56, 139, 253); // #388BFD
 const CLR_ACCENT_CYAN_TEXT: u32 = rgb(121, 192, 255); // #79C0FF
 const CLR_ACCENT_ORANGE: u32 = rgb(255, 166, 87); // #FFA657
 
@@ -70,30 +72,32 @@ const CLR_SPARK_NET_LINE: u32 = rgb(188, 140, 255);
 const CLR_SPARK_NET_FILL: u32 = rgb(39, 25, 62);
 const CLR_SPARK_GRID: u32 = rgb(33, 39, 48);
 
-// ListView row highlight colors
-const CLR_ROW_EVEN_BG: u32 = rgb(15, 20, 27);
-const CLR_ROW_ODD_BG: u32 = rgb(20, 26, 35);
-const CLR_ROW_NORMAL_FG: u32 = rgb(220, 228, 236);
+// ListView row highlight colors (refined dark theme)
+const CLR_ROW_EVEN_BG: u32 = rgb(15, 20, 27); // #0F141B
+const CLR_ROW_ODD_BG: u32 = rgb(19, 25, 34); // #131922
+const CLR_ROW_SELECTED_BG: u32 = rgb(29, 51, 77); // #1D334D
+const CLR_ROW_BORDER: u32 = rgb(28, 35, 46); // #1C232E
+const CLR_ROW_NORMAL_FG: u32 = rgb(226, 232, 240);
 
-const CLR_ROW_TOUCH_BG: u32 = rgb(72, 24, 28);
-const CLR_ROW_TOUCH_FG: u32 = rgb(255, 190, 184);
+const CLR_ROW_TOUCH_BG: u32 = rgb(44, 20, 24); // #2C1418
+const CLR_ROW_TOUCH_FG: u32 = rgb(255, 196, 190);
 
-const CLR_ROW_BOTTOM_BG: u32 = rgb(54, 32, 18);
-const CLR_ROW_BOTTOM_FG: u32 = rgb(255, 210, 164);
+const CLR_ROW_BOTTOM_BG: u32 = rgb(40, 29, 16); // #281D10
+const CLR_ROW_BOTTOM_FG: u32 = rgb(255, 214, 168);
 
-const CLR_ROW_INJECTED_BG: u32 = rgb(58, 26, 82);
-const CLR_ROW_INJECTED_FG: u32 = rgb(234, 192, 255);
+const CLR_ROW_INJECTED_BG: u32 = rgb(38, 22, 50); // #261632
+const CLR_ROW_INJECTED_FG: u32 = rgb(234, 198, 255);
 
-const CLR_ROW_SPIKE_CPU_BG: u32 = rgb(18, 44, 70);
-const CLR_ROW_SPIKE_CPU_FG: u32 = rgb(168, 216, 255);
+const CLR_ROW_SPIKE_CPU_BG: u32 = rgb(17, 34, 52); // #112234
+const CLR_ROW_SPIKE_CPU_FG: u32 = rgb(184, 222, 255);
 
-const CLR_ROW_SPIKE_DISK_BG: u32 = rgb(18, 50, 35);
-const CLR_ROW_SPIKE_DISK_FG: u32 = rgb(148, 240, 178);
+const CLR_ROW_SPIKE_DISK_BG: u32 = rgb(17, 38, 28); // #11261C
+const CLR_ROW_SPIKE_DISK_FG: u32 = rgb(164, 242, 190);
 
-const CLR_ROW_SPIKE_NET_BG: u32 = rgb(56, 39, 16);
-const CLR_ROW_SPIKE_NET_FG: u32 = rgb(250, 214, 134);
+const CLR_ROW_SPIKE_NET_BG: u32 = rgb(40, 30, 16); // #281E10
+const CLR_ROW_SPIKE_NET_FG: u32 = rgb(250, 218, 146);
 
-const CLR_ROW_PROC_HOT_BG: u32 = rgb(24, 36, 52);
+const CLR_ROW_PROC_HOT_BG: u32 = rgb(21, 31, 45); // #151F2D
 const CLR_ROW_PROC_HOT_FG: u32 = rgb(235, 242, 250);
 
 // Win32 window styles & messages
@@ -105,18 +109,20 @@ const WS_CLIPCHILDREN: u32 = 0x02000000;
 const WS_CHILD: u32 = 0x40000000;
 const WS_VISIBLE: u32 = 0x10000000;
 const WS_TABSTOP: u32 = 0x00010000;
-const WS_VSCROLL: u32 = 0x00200000;
 
 const BS_OWNERDRAW: u32 = 0x0000000B;
 
 const ES_MULTILINE: u32 = 0x0004;
 const ES_AUTOVSCROLL: u32 = 0x0040;
 const ES_READONLY: u32 = 0x0800;
+const EM_SETMARGINS: u32 = 0x00D3;
+const EC_LEFTMARGIN: usize = 0x0001;
+const EC_RIGHTMARGIN: usize = 0x0002;
 
 const LVS_REPORT: u32 = 0x0001;
 const LVS_SINGLESEL: u32 = 0x0004;
 const LVS_SHOWSELALWAYS: u32 = 0x0008;
-const LVS_EX_GRIDLINES: usize = 0x00000001;
+const LVS_OWNERDRAWFIXED: u32 = 0x0400;
 const LVS_EX_FULLROWSELECT: usize = 0x00000020;
 const LVS_EX_LABELTIP: usize = 0x00004000;
 const LVS_EX_DOUBLEBUFFER: usize = 0x00010000;
@@ -137,6 +143,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_DRAWITEM: u32 = 0x002B;
+const WM_MEASUREITEM: u32 = 0x002C;
 const WM_SETFONT: u32 = 0x0030;
 const WM_NOTIFY: u32 = 0x004E;
 const WM_NCCREATE: u32 = 0x0081;
@@ -157,6 +164,8 @@ const LVM_GETHEADER: u32 = LVM_FIRST + 31;
 const LVM_SETTEXTCOLOR: u32 = LVM_FIRST + 36;
 const LVM_SETTEXTBKCOLOR: u32 = LVM_FIRST + 38;
 const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
+const LVM_GETCOLUMNWIDTH: u32 = LVM_FIRST + 29;
+const LVM_SETCOLUMNWIDTH: u32 = LVM_FIRST + 30;
 const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
 const LVM_INSERTITEMW: u32 = LVM_FIRST + 77;
 const LVM_INSERTCOLUMNW: u32 = LVM_FIRST + 97;
@@ -171,6 +180,7 @@ const LVCFMT_RIGHT: i32 = 0x0001;
 
 const LVIF_TEXT: u32 = 0x0001;
 const LVIF_STATE: u32 = 0x0008;
+const LVIS_FOCUSED: u32 = 0x0001;
 const LVIS_SELECTED: u32 = 0x0002;
 
 // Header messages
@@ -187,12 +197,13 @@ const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
 const LVN_ITEMCHANGED: u32 = (-101i32) as u32;
 
 const CDDS_PREPAINT: u32 = 0x00000001;
+const CDDS_POSTPAINT: u32 = 0x00000002;
 const CDDS_ITEM: u32 = 0x00010000;
 const CDDS_ITEMPREPAINT: u32 = CDDS_ITEM | CDDS_PREPAINT;
 
 const CDRF_DODEFAULT: LRESULT = 0x00000000;
-const CDRF_NEWFONT: LRESULT = 0x00000002;
 const CDRF_SKIPDEFAULT: LRESULT = 0x00000004;
+const CDRF_NOTIFYPOSTPAINT: LRESULT = 0x00000010;
 const CDRF_NOTIFYITEMDRAW: LRESULT = 0x00000020;
 
 const CDIS_SELECTED: u32 = 0x0001;
@@ -210,6 +221,7 @@ const DT_LEFT: u32 = 0x00000000;
 const DT_CENTER: u32 = 0x00000001;
 const DT_RIGHT: u32 = 0x00000002;
 const DT_VCENTER: u32 = 0x00000004;
+const DT_WORDBREAK: u32 = 0x00000010;
 const DT_SINGLELINE: u32 = 0x00000020;
 const DT_NOPREFIX: u32 = 0x00000800;
 const DT_CALCRECT: u32 = 0x00000400;
@@ -238,6 +250,8 @@ const IDC_CHK_MOVES: usize = 105;
 const IDC_TAB_INPUTS: usize = 111;
 const IDC_TAB_SPIKES: usize = 112;
 const IDC_TAB_PROCS: usize = 113;
+const IDC_BTN_LANG_PL: usize = 121;
+const IDC_BTN_LANG_EN: usize = 122;
 const IDC_LISTVIEW: usize = 201;
 const IDC_INSPECTOR: usize = 202;
 
@@ -339,6 +353,16 @@ struct DRAWITEMSTRUCT {
     hwnd_item: HWND,
     hdc: HDC,
     rc_item: RECT,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct MEASUREITEMSTRUCT {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
     item_data: usize,
 }
 
@@ -655,11 +679,16 @@ fn to_wide(s: &str) -> Vec<u16> {
     v
 }
 
-fn format_idle_pl(secs: u64) -> String {
+fn format_idle(secs: u64, lang: Lang) -> String {
     if secs >= 3600 {
+        let unit = match lang {
+            Lang::Pl => 'g',
+            Lang::En => 'h',
+        };
         format!(
-            "{}g {:02}m {:02}s",
+            "{}{} {:02}m {:02}s",
             secs / 3600,
+            unit,
             (secs % 3600) / 60,
             secs % 60
         )
@@ -668,60 +697,116 @@ fn format_idle_pl(secs: u64) -> String {
     }
 }
 
-fn format_idle_short(secs: u64) -> String {
+#[cfg(test)]
+fn format_idle_pl(secs: u64) -> String {
+    format_idle(secs, Lang::Pl)
+}
+
+fn format_idle_short(secs: u64, lang: Lang) -> String {
     if secs < 60 {
         format!("{}s", secs)
     } else if secs < 3600 {
         format!("{}m {:02}s", secs / 60, secs % 60)
     } else {
-        format!("{}g {:02}m", secs / 3600, (secs % 3600) / 60)
+        let unit = match lang {
+            Lang::Pl => 'g',
+            Lang::En => 'h',
+        };
+        format!("{}{} {:02}m", secs / 3600, unit, (secs % 3600) / 60)
     }
 }
 
+fn diagnostic_verdict(
+    lang: Lang,
+    touch_clicks: u64,
+    injected_clicks: u64,
+    bottom_events: u64,
+    spikes_count: usize,
+) -> (&'static str, u32) {
+    match lang {
+        Lang::Pl => {
+            if touch_clicks > 0 && injected_clicks > 0 {
+                (
+                    "UWAGA: Wykryto zarówno kliknięcia z digitizera dotykowego, jak i programowe wstrzyknięcia (SendInput)!",
+                    CLR_ACCENT_RED_TEXT,
+                )
+            } else if touch_clicks > 0 {
+                (
+                    "Wykryto kliknięcia z digitizera dotykowego (możliwy uszkodzony ekran dotykowy / ghost touch!)",
+                    CLR_ACCENT_RED_TEXT,
+                )
+            } else if injected_clicks > 0 {
+                (
+                    "Wykryto programowe wstrzyknięcia kliknięć (SendInput — sprawdź kolumnę Podejrzany proces!)",
+                    CLR_ACCENT_PURPLE_TEXT,
+                )
+            } else if bottom_events > 0 {
+                (
+                    "Aktywność w dolnej strefie ekranu (Mysz HID — brak sygnałów z digitizera dotykowego ani SendInput).",
+                    CLR_ACCENT_AMBER_TEXT,
+                )
+            } else if spikes_count > 0 {
+                (
+                    "Brak podejrzanych kliknięć; zarejestrowano nagłe skoki zasobów (sprawdź zakładkę Nagłe Skoki).",
+                    CLR_ACCENT_CYAN_TEXT,
+                )
+            } else {
+                (
+                    "Oczekiwanie na anomalie w bezczynności... Kliknij [Uzbrój / Wyczyść] przed odejściem od PC.",
+                    CLR_TEXT_SECONDARY,
+                )
+            }
+        }
+        Lang::En => {
+            if touch_clicks > 0 && injected_clicks > 0 {
+                (
+                    "ALERT: Detected both touch digitizer clicks and programmatic SendInput injections!",
+                    CLR_ACCENT_RED_TEXT,
+                )
+            } else if touch_clicks > 0 {
+                (
+                    "Touch digitizer clicks detected (possible failing touch screen / ghost touch!)",
+                    CLR_ACCENT_RED_TEXT,
+                )
+            } else if injected_clicks > 0 {
+                (
+                    "Programmatic click injections detected (SendInput — inspect the Details / Suspect column!)",
+                    CLR_ACCENT_PURPLE_TEXT,
+                )
+            } else if bottom_events > 0 {
+                (
+                    "Bottom-screen activity detected (HID Mouse — no touch digitizer or SendInput signals).",
+                    CLR_ACCENT_AMBER_TEXT,
+                )
+            } else if spikes_count > 0 {
+                (
+                    "No suspicious clicks; sudden resource spikes recorded (check the Resource Spikes tab).",
+                    CLR_ACCENT_CYAN_TEXT,
+                )
+            } else {
+                (
+                    "Waiting for idle anomalies... Click [Arm / Clear] before leaving your PC unattended.",
+                    CLR_TEXT_SECONDARY,
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn diagnostic_verdict_pl(
     touch_clicks: u64,
     injected_clicks: u64,
     bottom_events: u64,
     spikes_count: usize,
 ) -> (&'static str, u32) {
-    if touch_clicks > 0 && injected_clicks > 0 {
-        (
-            "UWAGA: Wykryto zarówno kliknięcia z digitizera dotykowego, jak i programowe wstrzyknięcia (SendInput)!",
-            CLR_ACCENT_RED_TEXT,
-        )
-    } else if touch_clicks > 0 {
-        (
-            "Wykryto kliknięcia z digitizera dotykowego (możliwy uszkodzony ekran dotykowy / ghost touch!)",
-            CLR_ACCENT_RED_TEXT,
-        )
-    } else if injected_clicks > 0 {
-        (
-            "Wykryto programowe wstrzyknięcia kliknięć (SendInput — sprawdź kolumnę Podejrzany proces!)",
-            CLR_ACCENT_PURPLE_TEXT,
-        )
-    } else if bottom_events > 0 {
-        (
-            "Aktywność w dolnej strefie ekranu (Mysz HID — brak sygnałów z digitizera dotykowego ani SendInput).",
-            CLR_ACCENT_AMBER_TEXT,
-        )
-    } else if spikes_count > 0 {
-        (
-            "Brak podejrzanych kliknięć; zarejestrowano nagłe skoki zasobów (sprawdź zakładkę Nagłe Skoki).",
-            CLR_ACCENT_CYAN_TEXT,
-        )
-    } else {
-        (
-            "Oczekiwanie na anomalie w bezczynności... Kliknij [Uzbrój / Wyczyść] przed odejściem od PC.",
-            CLR_TEXT_SECONDARY,
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ViewTab {
-    Inputs,
-    Spikes,
-    Processes,
+    diagnostic_verdict(
+        Lang::Pl,
+        touch_clicks,
+        injected_clicks,
+        bottom_events,
+        spikes_count,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -756,6 +841,121 @@ impl RowHighlight {
             RowHighlight::ProcessHot => (CLR_ROW_PROC_HOT_FG, CLR_ROW_PROC_HOT_BG),
         }
     }
+
+    fn semantic_text_color(self) -> u32 {
+        match self {
+            RowHighlight::Normal => CLR_TEXT_PRIMARY,
+            RowHighlight::TouchOrBottomIdle => CLR_ACCENT_RED_TEXT,
+            RowHighlight::BottomZone => CLR_ACCENT_AMBER_TEXT,
+            RowHighlight::SoftwareInjected => CLR_ACCENT_PURPLE_TEXT,
+            RowHighlight::SpikeCpu => CLR_ACCENT_CYAN_TEXT,
+            RowHighlight::SpikeDisk => CLR_ACCENT_GREEN,
+            RowHighlight::SpikeNet => CLR_ACCENT_AMBER_TEXT,
+            RowHighlight::ProcessHot => CLR_ACCENT_CYAN_TEXT,
+        }
+    }
+}
+
+struct ColumnSpec {
+    title: &'static str,
+    min_px: i32,
+    weight: i32,
+    fmt: i32,
+}
+
+fn tab_columns(tab: ViewTab, lang: Lang) -> &'static [ColumnSpec] {
+    match (tab, lang) {
+        (ViewTab::Inputs, Lang::Pl) => &[
+            ColumnSpec { title: "Czas", min_px: 74, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Idle przed", min_px: 64, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Zdarzenie", min_px: 88, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Źródło", min_px: 120, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Pozycja / Strefa", min_px: 135, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Cel pod kursorem", min_px: 125, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Szczegóły / Podejrzany", min_px: 140, weight: 7, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Inputs, Lang::En) => &[
+            ColumnSpec { title: "Time", min_px: 74, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Idle before", min_px: 64, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Event", min_px: 88, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Origin", min_px: 120, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Position / Zone", min_px: 135, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Target under cursor", min_px: 125, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Details / Suspect", min_px: 140, weight: 7, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Spikes, Lang::Pl) => &[
+            ColumnSpec { title: "Czas", min_px: 74, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Idle", min_px: 56, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Typ", min_px: 64, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Proces (PID)", min_px: 135, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Skok / Wartość", min_px: 140, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Szczegóły / IP", min_px: 150, weight: 6, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Ścieżka pliku .exe", min_px: 140, weight: 6, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Spikes, Lang::En) => &[
+            ColumnSpec { title: "Time", min_px: 74, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Idle", min_px: 56, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Type", min_px: 64, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Process (PID)", min_px: 135, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Spike / Value", min_px: 140, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Details / IP", min_px: 150, weight: 6, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Executable path", min_px: 140, weight: 6, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Processes, Lang::Pl) => &[
+            ColumnSpec { title: "PID", min_px: 54, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Proces", min_px: 120, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "CPU %", min_px: 62, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Dysk Odczyt", min_px: 82, weight: 2, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Dysk Zapis", min_px: 82, weight: 2, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Poł.", min_px: 60, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Zdalne IP:Port", min_px: 130, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Ścieżka .exe", min_px: 140, weight: 6, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Processes, Lang::En) => &[
+            ColumnSpec { title: "PID", min_px: 54, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Process", min_px: 120, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "CPU %", min_px: 62, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Disk Read", min_px: 82, weight: 2, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Disk Write", min_px: 82, weight: 2, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Conns", min_px: 60, weight: 1, fmt: LVCFMT_RIGHT },
+            ColumnSpec { title: "Remote IP:Port", min_px: 130, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Executable path", min_px: 140, weight: 6, fmt: LVCFMT_LEFT },
+        ],
+    }
+}
+
+fn fit_column_widths(avail_w: i32, mins: &[i32], weights: &[i32]) -> Vec<i32> {
+    let n = mins.len();
+    if n == 0 || weights.len() != n {
+        return Vec::new();
+    }
+    let min_sum: i64 = mins.iter().map(|&m| m.max(1) as i64).sum();
+    let target = (avail_w.max(0) as i64).max(min_sum);
+    let extra = target - min_sum;
+    let total_weight: i64 = weights.iter().map(|&w| w.max(1) as i64).sum();
+
+    let mut widths: Vec<i32> = Vec::with_capacity(n);
+    let mut used_extra: i64 = 0;
+    for i in 0..n {
+        let w = weights[i].max(1) as i64;
+        let add = (extra * w) / total_weight;
+        used_extra += add;
+        widths.push((mins[i].max(1) as i64 + add) as i32);
+    }
+
+    let mut rem = (extra - used_extra) as usize;
+    if rem > 0 {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| b.cmp(&a)));
+        let mut k = 0;
+        while rem > 0 {
+            let idx = order[k % n];
+            widths[idx] += 1;
+            rem -= 1;
+            k += 1;
+        }
+    }
+    widths
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -854,6 +1054,17 @@ struct GdiResources {
     br_accent_red: HBRUSH,
     br_accent_purple: HBRUSH,
     br_accent_blue: HBRUSH,
+    br_accent_blue_hot: HBRUSH,
+    br_row_even: HBRUSH,
+    br_row_odd: HBRUSH,
+    br_row_selected: HBRUSH,
+    br_row_touch: HBRUSH,
+    br_row_bottom: HBRUSH,
+    br_row_injected: HBRUSH,
+    br_row_spike_cpu: HBRUSH,
+    br_row_spike_disk: HBRUSH,
+    br_row_spike_net: HBRUSH,
+    br_row_proc_hot: HBRUSH,
     br_spark_cpu_fill: HBRUSH,
     br_spark_disk_fill: HBRUSH,
     br_spark_net_fill: HBRUSH,
@@ -862,6 +1073,8 @@ struct GdiResources {
     pen_spark_net: HPEN,
     pen_spark_grid: HPEN,
     pen_border: HPEN,
+    pen_row_border: HPEN,
+    pen_row_selected_edge: HPEN,
     pen_check_white: HPEN,
 }
 
@@ -943,6 +1156,17 @@ impl GdiResources {
             br_accent_red: CreateSolidBrush(CLR_ACCENT_RED),
             br_accent_purple: CreateSolidBrush(CLR_ACCENT_PURPLE),
             br_accent_blue: CreateSolidBrush(CLR_ACCENT_BLUE),
+            br_accent_blue_hot: CreateSolidBrush(CLR_ACCENT_BLUE_HOT),
+            br_row_even: CreateSolidBrush(CLR_ROW_EVEN_BG),
+            br_row_odd: CreateSolidBrush(CLR_ROW_ODD_BG),
+            br_row_selected: CreateSolidBrush(CLR_ROW_SELECTED_BG),
+            br_row_touch: CreateSolidBrush(CLR_ROW_TOUCH_BG),
+            br_row_bottom: CreateSolidBrush(CLR_ROW_BOTTOM_BG),
+            br_row_injected: CreateSolidBrush(CLR_ROW_INJECTED_BG),
+            br_row_spike_cpu: CreateSolidBrush(CLR_ROW_SPIKE_CPU_BG),
+            br_row_spike_disk: CreateSolidBrush(CLR_ROW_SPIKE_DISK_BG),
+            br_row_spike_net: CreateSolidBrush(CLR_ROW_SPIKE_NET_BG),
+            br_row_proc_hot: CreateSolidBrush(CLR_ROW_PROC_HOT_BG),
             br_spark_cpu_fill: CreateSolidBrush(CLR_SPARK_CPU_FILL),
             br_spark_disk_fill: CreateSolidBrush(CLR_SPARK_DISK_FILL),
             br_spark_net_fill: CreateSolidBrush(CLR_SPARK_NET_FILL),
@@ -951,6 +1175,8 @@ impl GdiResources {
             pen_spark_net: CreatePen(PS_SOLID, line_w, CLR_SPARK_NET_LINE),
             pen_spark_grid: CreatePen(PS_SOLID, 1, CLR_SPARK_GRID),
             pen_border: CreatePen(PS_SOLID, 1, CLR_BORDER),
+            pen_row_border: CreatePen(PS_SOLID, 1, CLR_ROW_BORDER),
+            pen_row_selected_edge: CreatePen(PS_SOLID, 1, CLR_ACCENT_BLUE),
             pen_check_white: CreatePen(PS_SOLID, check_w, CLR_TEXT_PRIMARY),
         }
     }
@@ -959,7 +1185,7 @@ impl GdiResources {
 impl Drop for GdiResources {
     fn drop(&mut self) {
         unsafe {
-            let objs: [HGDIOBJ; 28] = [
+            let objs: [HGDIOBJ; 41] = [
                 self.font_ui,
                 self.font_bold,
                 self.font_banner,
@@ -979,6 +1205,17 @@ impl Drop for GdiResources {
                 self.br_accent_red,
                 self.br_accent_purple,
                 self.br_accent_blue,
+                self.br_accent_blue_hot,
+                self.br_row_even,
+                self.br_row_odd,
+                self.br_row_selected,
+                self.br_row_touch,
+                self.br_row_bottom,
+                self.br_row_injected,
+                self.br_row_spike_cpu,
+                self.br_row_spike_disk,
+                self.br_row_spike_net,
+                self.br_row_proc_hot,
                 self.br_spark_cpu_fill,
                 self.br_spark_disk_fill,
                 self.br_spark_net_fill,
@@ -987,6 +1224,8 @@ impl Drop for GdiResources {
                 self.pen_spark_net,
                 self.pen_spark_grid,
                 self.pen_border,
+                self.pen_row_border,
+                self.pen_row_selected_edge,
                 self.pen_check_white,
             ];
             for obj in objs {
@@ -1012,11 +1251,17 @@ struct GuiState {
     hwnd_tab_inputs: Cell<HWND>,
     hwnd_tab_spikes: Cell<HWND>,
     hwnd_tab_procs: Cell<HWND>,
+    hwnd_btn_lang_pl: Cell<HWND>,
+    hwnd_btn_lang_en: Cell<HWND>,
     hwnd_list: Cell<HWND>,
     hwnd_list_header: Cell<HWND>,
     orig_list_wndproc: Cell<isize>,
     hwnd_inspector: Cell<HWND>,
     active_tab: Cell<ViewTab>,
+    lang: Cell<Lang>,
+    initial_select_row: Cell<Option<usize>>,
+    preview_mode: bool,
+    preview_idle_secs: u64,
     start_tick_ms: u64,
     timer_ticks: Cell<u64>,
     autoclose_ms: Cell<Option<u64>>,
@@ -1031,7 +1276,7 @@ impl GuiState {
     }
 
     fn header_height(&self) -> i32 {
-        self.scale(136)
+        self.scale(148)
     }
 
     fn toolbar_height(&self) -> i32 {
@@ -1043,7 +1288,25 @@ impl GuiState {
     }
 
     fn inspector_height(&self) -> i32 {
-        self.scale(48)
+        self.scale(56)
+    }
+
+    fn window_title(lang: Lang) -> &'static str {
+        match lang {
+            Lang::Pl => {
+                "Idle Strażnik — Monitor Bezczynności, Kliknięć (Dotyk vs Program) i Skoków Zasobów"
+            }
+            Lang::En => {
+                "Idle Guardian — Idle, Click Origin (Touch vs Software) & Resource Spike Monitor"
+            }
+        }
+    }
+
+    fn default_inspector_prompt(lang: Lang) -> &'static str {
+        match lang {
+            Lang::Pl => "Inspektor szczegółów: kliknij dowolny wiersz w tabeli powyżej, aby wyświetlić i skopiować pełną ścieżkę .exe, identyfikator urządzenia HID, podejrzany proces lub adres IP:Port.",
+            Lang::En => "Detail Inspector: click any row above to inspect and copy the full .exe path, HID device ID, suspect process, or remote IP:Port.",
+        }
     }
 
     unsafe fn set_inspector_text(&self, text: &str) {
@@ -1085,12 +1348,20 @@ impl GuiState {
         self.hwnd_tab_inputs.set(mk_owner_btn(IDC_TAB_INPUTS));
         self.hwnd_tab_spikes.set(mk_owner_btn(IDC_TAB_SPIKES));
         self.hwnd_tab_procs.set(mk_owner_btn(IDC_TAB_PROCS));
+        self.hwnd_btn_lang_pl.set(mk_owner_btn(IDC_BTN_LANG_PL));
+        self.hwnd_btn_lang_en.set(mk_owner_btn(IDC_BTN_LANG_EN));
 
         let hwnd_lv = CreateWindowExW(
             0,
             lv_class.as_ptr(),
             empty.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | LVS_REPORT
+                | LVS_SINGLESEL
+                | LVS_SHOWSELALWAYS
+                | LVS_OWNERDRAWFIXED,
             0,
             0,
             100,
@@ -1102,9 +1373,7 @@ impl GuiState {
         );
         self.hwnd_list.set(hwnd_lv);
 
-        let ex_styles =
-            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES | LVS_EX_LABELTIP)
-                as isize;
+        let ex_styles = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as isize;
         let _ = SendMessageW(hwnd_lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, ex_styles);
         let _ = SendMessageW(hwnd_lv, WM_SETFONT, self.gdi.font_ui as usize, 1);
 
@@ -1127,18 +1396,16 @@ impl GuiState {
             self.orig_list_wndproc.set(prev);
         }
 
-        let default_inspector = to_wide(
-            "Inspektor szczegółów: kliknij dowolny wiersz w tabeli powyżej, aby wyświetlić i skopiować pełną ścieżkę .exe, identyfikator urządzenia HID, podejrzany proces lub adres IP:Port.",
-        );
+        let default_inspector = to_wide(Self::default_inspector_prompt(self.lang.get()));
         let hwnd_ed = CreateWindowExW(
             0,
             edit_class.as_ptr(),
             default_inspector.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
             0,
             0,
             100,
-            48,
+            56,
             hwnd,
             IDC_INSPECTOR as HMENU,
             self.hinstance,
@@ -1146,6 +1413,13 @@ impl GuiState {
         );
         let _ = SetWindowTheme(hwnd_ed, dark_explorer.as_ptr(), null());
         let _ = SendMessageW(hwnd_ed, WM_SETFONT, self.gdi.font_ui as usize, 1);
+        let ed_margin = (self.scale(8) as usize) & 0xFFFF;
+        let _ = SendMessageW(
+            hwnd_ed,
+            EM_SETMARGINS,
+            EC_LEFTMARGIN | EC_RIGHTMARGIN,
+            ((ed_margin << 16) | ed_margin) as isize,
+        );
         self.hwnd_inspector.set(hwnd_ed);
 
         self.rebuild_listview_columns();
@@ -1179,11 +1453,11 @@ impl GuiState {
         let _ = MoveWindow(self.hwnd_btn_arm.get(), x, tb_y, arm_w, btn_h, 1);
         x += arm_w + gap;
 
-        let pause_w = self.scale(124);
+        let pause_w = self.scale(128);
         let _ = MoveWindow(self.hwnd_btn_pause.get(), x, tb_y, pause_w, btn_h, 1);
         x += pause_w + gap;
 
-        let save_w = self.scale(130);
+        let save_w = self.scale(136);
         let _ = MoveWindow(self.hwnd_btn_save.get(), x, tb_y, save_w, btn_h, 1);
 
         let chk_moves_w = self.scale(148);
@@ -1208,12 +1482,40 @@ impl GuiState {
             1,
         );
 
-        // Row 2: View mode tabs
+        // Row 2: View mode tabs (left) + [ PL | EN ] segmented switcher (right)
         let tab_y = hdr_h + tb_h + self.scale(2);
         let tab_item_h = tab_h - self.scale(2);
-        let t1_w = self.scale(200);
-        let t2_w = self.scale(264);
-        let t3_w = self.scale(174);
+        let lang_btn_w = self.scale(38);
+        let en_x = w - pad - lang_btn_w;
+        let pl_x = en_x - lang_btn_w;
+        let _ = MoveWindow(
+            self.hwnd_btn_lang_pl.get(),
+            pl_x,
+            tab_y,
+            lang_btn_w,
+            tab_item_h,
+            1,
+        );
+        let _ = MoveWindow(
+            self.hwnd_btn_lang_en.get(),
+            en_x,
+            tab_y,
+            lang_btn_w,
+            tab_item_h,
+            1,
+        );
+
+        let max_tabs_right = (pl_x - self.scale(8)).max(pad + self.scale(320));
+        let avail_tabs_w = max_tabs_right - pad - self.scale(8);
+        let desired_sum = self.scale(200) + self.scale(268) + self.scale(174);
+        let (t1_w, t2_w, t3_w) = if avail_tabs_w >= desired_sum {
+            (self.scale(200), self.scale(268), self.scale(174))
+        } else {
+            let t1 = (avail_tabs_w * 200) / desired_sum;
+            let t2 = (avail_tabs_w * 268) / desired_sum;
+            let t3 = (avail_tabs_w - t1 - t2).max(self.scale(90));
+            (t1, t2, t3)
+        };
 
         let mut tx = pad;
         let _ = MoveWindow(self.hwnd_tab_inputs.get(), tx, tab_y, t1_w, tab_item_h, 1);
@@ -1222,21 +1524,55 @@ impl GuiState {
         tx += t2_w + self.scale(4);
         let _ = MoveWindow(self.hwnd_tab_procs.get(), tx, tab_y, t3_w, tab_item_h, 1);
 
-        // Main ListView & Bottom Detail Inspector Strip
+        // Main ListView (1px inset inside painted #30363D frame) & Bottom Detail Inspector Strip
         let lv_top = hdr_h + tb_h + tab_h + self.scale(2);
         let insp_bottom_margin = self.scale(8);
         let insp_top = (h - insp_bottom_margin - insp_h).max(lv_top + self.scale(90));
         let lv_h = (insp_top - self.scale(6) - lv_top).max(self.scale(80));
 
-        let _ = MoveWindow(self.hwnd_list.get(), pad, lv_top, w - 2 * pad, lv_h, 1);
+        let _ = MoveWindow(
+            self.hwnd_list.get(),
+            pad + 1,
+            lv_top + 1,
+            (w - 2 * pad - 2).max(40),
+            (lv_h - 2).max(40),
+            1,
+        );
+        self.fit_listview_columns();
+
+        let insp_pad_y = self.scale(5);
         let _ = MoveWindow(
             self.hwnd_inspector.get(),
             pad + 1,
-            insp_top + 1,
+            insp_top + insp_pad_y,
             (w - 2 * pad - 2).max(40),
-            (insp_h - 2).max(20),
+            (insp_h - 2 * insp_pad_y).max(20),
             1,
         );
+    }
+
+    unsafe fn fit_listview_columns(&self) {
+        let hwnd_lv = self.hwnd_list.get();
+        if hwnd_lv.is_null() {
+            return;
+        }
+        let mut lv_rc = RECT::default();
+        if GetClientRect(hwnd_lv, &mut lv_rc) == 0 {
+            return;
+        }
+        let client_w = lv_rc.right - lv_rc.left;
+        if client_w <= 0 {
+            return;
+        }
+        let specs = tab_columns(self.active_tab.get(), self.lang.get());
+        let mins: Vec<i32> = specs.iter().map(|c| self.scale(c.min_px)).collect();
+        let weights: Vec<i32> = specs.iter().map(|c| c.weight).collect();
+        let min_sum: i32 = mins.iter().sum();
+        let avail_w = (client_w - self.scale(2)).max(min_sum);
+        let widths = fit_column_widths(avail_w, &mins, &weights);
+        for (idx, w) in widths.into_iter().enumerate() {
+            let _ = SendMessageW(hwnd_lv, LVM_SETCOLUMNWIDTH, idx, w as isize);
+        }
     }
 
     unsafe fn rebuild_listview_columns(&self) {
@@ -1255,54 +1591,24 @@ impl GuiState {
             meta.row_details.clear();
             meta.cached_cells.clear();
             meta.last_sig = ViewSignature::Empty;
-            meta.selected_id = None;
         }
 
-        let cols: &[(&str, i32, i32)] = match self.active_tab.get() {
-            ViewTab::Inputs => &[
-                ("Czas", 90, LVCFMT_LEFT),
-                ("Idle przed", 74, LVCFMT_RIGHT),
-                ("Zdarzenie", 110, LVCFMT_LEFT),
-                ("Źródło (Dotyk/Program/Mysz)", 168, LVCFMT_LEFT),
-                ("Pozycja / Strefa", 162, LVCFMT_LEFT),
-                ("Cel pod kursorem", 148, LVCFMT_LEFT),
-                ("Szczegóły / Podejrzany proces", 240, LVCFMT_LEFT),
-            ],
-            ViewTab::Spikes => &[
-                ("Czas", 90, LVCFMT_LEFT),
-                ("Idle", 70, LVCFMT_RIGHT),
-                ("Typ", 68, LVCFMT_LEFT),
-                ("Proces (PID)", 156, LVCFMT_LEFT),
-                ("Skok / Wartość", 166, LVCFMT_LEFT),
-                ("Szczegóły / IP", 190, LVCFMT_LEFT),
-                ("Ścieżka pliku .exe", 245, LVCFMT_LEFT),
-            ],
-            ViewTab::Processes => &[
-                ("PID", 66, LVCFMT_LEFT),
-                ("Proces", 145, LVCFMT_LEFT),
-                ("CPU %", 72, LVCFMT_RIGHT),
-                ("Dysk Odczyt", 98, LVCFMT_RIGHT),
-                ("Dysk Zapis", 98, LVCFMT_RIGHT),
-                ("Połączenia", 84, LVCFMT_RIGHT),
-                ("Zdalne IP:Port", 175, LVCFMT_LEFT),
-                ("Ścieżka .exe", 245, LVCFMT_LEFT),
-            ],
-        };
-
-        for (idx, (title, px_w, fmt)) in cols.iter().enumerate() {
-            let mut wide = to_wide(title);
+        let cols = tab_columns(self.active_tab.get(), self.lang.get());
+        for (idx, col) in cols.iter().enumerate() {
+            let mut wide = to_wide(col.title);
+            let px = self.scale(col.min_px);
             let lvc = LVCOLUMNW {
                 mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
-                fmt: *fmt,
-                cx: self.scale(*px_w),
+                fmt: col.fmt,
+                cx: px,
                 psz_text: wide.as_mut_ptr(),
                 cch_text_max: wide.len() as i32,
                 i_sub_item: idx as i32,
                 i_image: 0,
                 i_order: idx as i32,
-                cx_min: 40,
-                cx_default: self.scale(*px_w),
-                cx_ideal: self.scale(*px_w),
+                cx_min: self.scale(36),
+                cx_default: px,
+                cx_ideal: px,
             };
             let _ = SendMessageW(
                 hwnd_lv,
@@ -1312,11 +1618,12 @@ impl GuiState {
             );
         }
 
+        self.fit_listview_columns();
         let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 1, 0);
         let _ = InvalidateRect(hwnd_lv, null(), 0);
     }
 
-    fn prepare_input_row(ev: &MouseInputEvent) -> PreparedRow {
+    fn prepare_input_row(ev: &MouseInputEvent, lang: Lang) -> PreparedRow {
         let highlight = match &ev.origin {
             InputOrigin::TouchScreen { .. } | InputOrigin::Pen { .. } => {
                 RowHighlight::TouchOrBottomIdle
@@ -1329,46 +1636,73 @@ impl GuiState {
             _ => RowHighlight::Normal,
         };
 
-        let target_col = if ev.target_window.is_empty() {
-            ev.target_process.clone()
+        let target_proc = localize_sentinel(&ev.target_process, lang);
+        let target_win = localize_sentinel(&ev.target_window, lang);
+        let fg_proc = localize_sentinel(&ev.foreground_process, lang);
+
+        let target_col = if target_win.is_empty() {
+            target_proc.clone()
         } else {
-            format!("{} [{}]", ev.target_process, ev.target_window)
+            format!("{} [{}]", target_proc, target_win)
         };
 
-        let origin_detail = ev.origin.detail_pl();
+        let origin_detail = ev.origin.detail(lang);
         let detail_col = if !ev.foreground_process.is_empty()
             && ev.foreground_process != ev.target_process
         {
-            format!("{} (tło/fg: {})", origin_detail, ev.foreground_process)
+            match lang {
+                Lang::Pl => format!("{} (tło/fg: {})", origin_detail, fg_proc),
+                Lang::En => format!("{} (fg: {})", origin_detail, fg_proc),
+            }
         } else {
             origin_detail.clone()
         };
 
-        let full_inspector = format!(
-            "[Zdarzenie #{}] Czas: {} | Idle przed: {} | Typ: {} | Pozycja: ({}, {}) [{}]\r\nŹródło: {} — {} | Cel pod kursorem: {} (\"{}\") | Aktywne okno: {}",
-            ev.id,
-            ev.timestamp_str,
-            format_idle_pl(ev.idle_secs_before),
-            ev.kind.label_pl(),
-            ev.x,
-            ev.y,
-            ev.screen_zone,
-            ev.origin.short_label_pl(),
-            origin_detail,
-            ev.target_process,
-            ev.target_window,
-            ev.foreground_process
-        );
+        let zone_cell = ev.screen_zone_short(lang);
+        let zone_full = ev.screen_zone_for(lang);
+
+        let full_inspector = match lang {
+            Lang::Pl => format!(
+                "[Zdarzenie #{}] Czas: {} | Idle przed: {} | Typ: {} | Pozycja: ({}, {}) [{}]\r\nŹródło: {} — {} | Cel pod kursorem: {} (\"{}\") | Aktywne okno: {}",
+                ev.id,
+                ev.timestamp_str,
+                format_idle(ev.idle_secs_before, lang),
+                ev.kind.label(lang),
+                ev.x,
+                ev.y,
+                zone_full,
+                ev.origin.short_label(lang),
+                origin_detail,
+                target_proc,
+                target_win,
+                fg_proc
+            ),
+            Lang::En => format!(
+                "[Event #{}] Time: {} | Idle before: {} | Type: {} | Position: ({}, {}) [{}]\r\nOrigin: {} — {} | Target under cursor: {} (\"{}\") | Active window: {}",
+                ev.id,
+                ev.timestamp_str,
+                format_idle(ev.idle_secs_before, lang),
+                ev.kind.label(lang),
+                ev.x,
+                ev.y,
+                zone_full,
+                ev.origin.short_label(lang),
+                origin_detail,
+                target_proc,
+                target_win,
+                fg_proc
+            ),
+        };
 
         PreparedRow {
             entity_id: ev.id,
             highlight,
             cells: vec![
                 ev.timestamp_str.clone(),
-                format_idle_short(ev.idle_secs_before),
-                ev.kind.label_pl().to_string(),
-                ev.origin.short_label_pl().to_string(),
-                format!("({}, {}) • {}", ev.x, ev.y, ev.screen_zone),
+                format_idle_short(ev.idle_secs_before, lang),
+                ev.kind.label(lang).to_string(),
+                ev.origin.short_label(lang).to_string(),
+                format!("({}, {}) • {}", ev.x, ev.y, zone_cell),
                 target_col,
                 detail_col,
             ],
@@ -1376,43 +1710,69 @@ impl GuiState {
         }
     }
 
-    fn prepare_spike_row(sp: &SpikeEvent) -> PreparedRow {
+    fn prepare_spike_row(sp: &SpikeEvent, lang: Lang) -> PreparedRow {
         let highlight = match sp.kind {
             SpikeKind::Cpu => RowHighlight::SpikeCpu,
             SpikeKind::Disk => RowHighlight::SpikeDisk,
             SpikeKind::Network => RowHighlight::SpikeNet,
         };
 
-        let full_inspector = format!(
-            "[Skok #{}] Czas: {} | Idle: {} | Typ: {} | Proces: {} (PID {}) | Wartość: {}\r\nSzczegóły / Sieć: {} | Pełna ścieżka pliku .exe: {}",
-            sp.id,
-            sp.timestamp_str,
-            format_idle_pl(sp.idle_secs),
-            sp.kind.label_pl(),
-            sp.process_name,
-            sp.pid,
-            sp.value_summary,
-            sp.details,
-            if sp.exe_path.is_empty() { "(brak dostępu / proces systemowy)" } else { &sp.exe_path }
-        );
+        let proc_name = sp.process_name_for(lang);
+        let val_summary = sp.value_summary_for(lang);
+        let details = sp.details_for(lang);
+
+        let full_inspector = match lang {
+            Lang::Pl => format!(
+                "[Skok #{}] Czas: {} | Idle: {} | Typ: {} | Proces: {} (PID {}) | Wartość: {}\r\nSzczegóły / Sieć: {} | Pełna ścieżka pliku .exe: {}",
+                sp.id,
+                sp.timestamp_str,
+                format_idle(sp.idle_secs, lang),
+                sp.kind.label(lang),
+                proc_name,
+                sp.pid,
+                val_summary,
+                details,
+                if sp.exe_path.is_empty() {
+                    "(brak dostępu / proces systemowy)"
+                } else {
+                    &sp.exe_path
+                }
+            ),
+            Lang::En => format!(
+                "[Spike #{}] Time: {} | Idle: {} | Type: {} | Process: {} (PID {}) | Value: {}\r\nDetails / Network: {} | Full .exe path: {}",
+                sp.id,
+                sp.timestamp_str,
+                format_idle(sp.idle_secs, lang),
+                sp.kind.label(lang),
+                proc_name,
+                sp.pid,
+                val_summary,
+                details,
+                if sp.exe_path.is_empty() {
+                    "(no access / system process)"
+                } else {
+                    &sp.exe_path
+                }
+            ),
+        };
 
         PreparedRow {
             entity_id: sp.id,
             highlight,
             cells: vec![
                 sp.timestamp_str.clone(),
-                format_idle_short(sp.idle_secs),
-                sp.kind.label_pl().to_string(),
-                format!("{} ({})", sp.process_name, sp.pid),
-                sp.value_summary.clone(),
-                sp.details.clone(),
+                format_idle_short(sp.idle_secs, lang),
+                sp.kind.label(lang).to_string(),
+                format!("{} ({})", proc_name, sp.pid),
+                val_summary.to_string(),
+                details.to_string(),
                 sp.exe_path.clone(),
             ],
             detail_text: full_inspector,
         }
     }
 
-    fn prepare_process_row(p: &ProcessSnap) -> PreparedRow {
+    fn prepare_process_row(p: &ProcessSnap, lang: Lang) -> PreparedRow {
         let is_hot = p.cpu_pct >= 3.0
             || p.disk_read_bps.saturating_add(p.disk_write_bps) >= 256 * 1024
             || p.net_conns > 0;
@@ -1427,25 +1787,47 @@ impl GuiState {
         } else {
             p.remote_endpoints.clone()
         };
+        let proc_name = localize_sentinel(&p.name, lang);
 
-        let full_inspector = format!(
-            "Proces: {} (PID {}) | CPU: {:.1}% | Dysk Odczyt: {} | Dysk Zapis: {} | Połączenia: {}\r\nZdalne IP:Port: {} | Pełna ścieżka .exe: {}",
-            p.name,
-            p.pid,
-            p.cpu_pct,
-            format_bytes_per_sec(p.disk_read_bps),
-            format_bytes_per_sec(p.disk_write_bps),
-            p.net_conns,
-            remote,
-            if p.exe_path.is_empty() { "(proces systemowy / brak ścieżki)" } else { &p.exe_path }
-        );
+        let full_inspector = match lang {
+            Lang::Pl => format!(
+                "Proces: {} (PID {}) | CPU: {:.1}% | Dysk Odczyt: {} | Dysk Zapis: {} | Połączenia: {}\r\nZdalne IP:Port: {} | Pełna ścieżka .exe: {}",
+                proc_name,
+                p.pid,
+                p.cpu_pct,
+                format_bytes_per_sec(p.disk_read_bps),
+                format_bytes_per_sec(p.disk_write_bps),
+                p.net_conns,
+                remote,
+                if p.exe_path.is_empty() {
+                    "(proces systemowy / brak ścieżki)"
+                } else {
+                    &p.exe_path
+                }
+            ),
+            Lang::En => format!(
+                "Process: {} (PID {}) | CPU: {:.1}% | Disk Read: {} | Disk Write: {} | Connections: {}\r\nRemote IP:Port: {} | Full .exe path: {}",
+                proc_name,
+                p.pid,
+                p.cpu_pct,
+                format_bytes_per_sec(p.disk_read_bps),
+                format_bytes_per_sec(p.disk_write_bps),
+                p.net_conns,
+                remote,
+                if p.exe_path.is_empty() {
+                    "(system process / no path)"
+                } else {
+                    &p.exe_path
+                }
+            ),
+        };
 
         PreparedRow {
             entity_id: p.pid as u64,
             highlight,
             cells: vec![
                 p.pid.to_string(),
-                p.name.clone(),
+                proc_name,
                 format!("{:.1}%", p.cpu_pct),
                 format_bytes_per_sec(p.disk_read_bps),
                 format_bytes_per_sec(p.disk_write_bps),
@@ -1460,8 +1842,13 @@ impl GuiState {
     unsafe fn refresh_ui(&self, force_table: bool) {
         let now_ms = get_tick_ms();
         let paused = self.ctx.paused.load(Ordering::Relaxed);
-        let idle_secs = self.ctx.current_idle_secs(now_ms);
+        let idle_secs = if self.preview_mode {
+            self.preview_idle_secs
+        } else {
+            self.ctx.current_idle_secs(now_ms)
+        };
         let tab = self.active_tab.get();
+        let lang = self.lang.get();
         let tick_num = self.timer_ticks.get();
         let last_sig = self.table_meta.borrow().last_sig;
 
@@ -1542,7 +1929,9 @@ impl GuiState {
                 },
                 ViewTab::Processes => {
                     let bucket = match last_sig {
-                        ViewSignature::Processes { sec_bucket } if !force_table && tick_num % 2 != 0 => {
+                        ViewSignature::Processes { sec_bucket }
+                            if !force_table && tick_num % 2 != 0 =>
+                        {
                             sec_bucket
                         }
                         _ => tick_num / 2 + 1,
@@ -1563,20 +1952,20 @@ impl GuiState {
                                     || e.idle_secs_before >= 5)
                         })
                         .take(MAX_DISPLAY_ROWS)
-                        .map(Self::prepare_input_row)
+                        .map(|e| Self::prepare_input_row(e, lang))
                         .collect(),
                     ViewTab::Spikes => st
                         .spikes
                         .iter()
                         .filter(|s| !only_idle || s.idle_secs >= idle_thresh)
                         .take(MAX_DISPLAY_ROWS)
-                        .map(Self::prepare_spike_row)
+                        .map(|s| Self::prepare_spike_row(s, lang))
                         .collect(),
                     ViewTab::Processes => st
                         .top_processes
                         .iter()
                         .take(MAX_DISPLAY_ROWS)
-                        .map(Self::prepare_process_row)
+                        .map(|p| Self::prepare_process_row(p, lang))
                         .collect(),
                 };
                 Some((new_sig, built))
@@ -1625,6 +2014,12 @@ impl GuiState {
             let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
         }
+        if force_table {
+            let _ = InvalidateRect(self.hwnd_btn_arm.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_btn_save.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_btn_lang_pl.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_btn_lang_en.get(), null(), 0);
+        }
 
         if let Some((sig, rows)) = maybe_rows {
             self.apply_listview_rows(sig, rows);
@@ -1644,6 +2039,11 @@ impl GuiState {
             meta.row_ids = rows.iter().map(|r| r.entity_id).collect();
             meta.row_details = rows.iter().map(|r| r.detail_text.clone()).collect();
             meta.last_sig = new_sig;
+            if let Some(init_idx) = self.initial_select_row.take() {
+                if init_idx < meta.row_ids.len() {
+                    meta.selected_id = Some(meta.row_ids[init_idx]);
+                }
+            }
             (old, meta.selected_id)
         };
 
@@ -1712,13 +2112,17 @@ impl GuiState {
 
         if let Some((sel_idx, detail)) = matched_sel_row {
             for idx in 0..new_len {
-                let want_state = if idx == sel_idx { LVIS_SELECTED } else { 0 };
+                let want_state = if idx == sel_idx {
+                    LVIS_SELECTED | LVIS_FOCUSED
+                } else {
+                    0
+                };
                 let lvi = LVITEMW {
                     mask: LVIF_STATE,
                     i_item: idx as i32,
                     i_sub_item: 0,
                     state: want_state,
-                    state_mask: LVIS_SELECTED,
+                    state_mask: LVIS_SELECTED | LVIS_FOCUSED,
                     psz_text: null_mut(),
                     cch_text_max: 0,
                     i_image: 0,
@@ -1743,6 +2147,7 @@ impl GuiState {
         }
 
         let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 1, 0);
+        self.fit_listview_columns();
         let _ = InvalidateRect(hwnd_lv, null(), 0);
     }
 
@@ -1819,17 +2224,27 @@ impl GuiState {
             };
             let _ = FillRect(hdc, &lower_rc, self.gdi.br_bg_main);
 
-            // Subtle divider line under tabs strip & crisp 1px border around bottom Detail Inspector
             let pad = self.scale(10);
             let insp_h = self.inspector_height();
             let lv_top = hdr_h + self.toolbar_height() + self.tab_row_height() + self.scale(2);
             let insp_top = (h - self.scale(8) - insp_h).max(lv_top + self.scale(90));
+            let lv_h = (insp_top - self.scale(6) - lv_top).max(self.scale(80));
+
+            let lv_border_rc = RECT {
+                left: pad,
+                top: lv_top,
+                right: w - pad,
+                bottom: lv_top + lv_h,
+            };
+            let _ = FrameRect(hdc, &lv_border_rc, self.gdi.br_border);
+
             let insp_border_rc = RECT {
                 left: pad,
                 top: insp_top,
                 right: w - pad,
                 bottom: insp_top + insp_h,
             };
+            let _ = FillRect(hdc, &insp_border_rc, self.gdi.br_bg_inspector);
             let _ = FrameRect(hdc, &insp_border_rc, self.gdi.br_border);
         }
 
@@ -1838,6 +2253,7 @@ impl GuiState {
 
     unsafe fn paint_dashboard_header(&self, hdc: HDC, w: i32, hdr_h: i32) {
         let snap = self.header_snap.borrow().clone();
+        let lang = self.lang.get();
         let full_rc = RECT {
             left: 0,
             top: 0,
@@ -1854,7 +2270,7 @@ impl GuiState {
             left: pad,
             top: self.scale(6),
             right: w - pad,
-            bottom: self.scale(72),
+            bottom: self.scale(78),
         };
         let _ = FillRect(hdc, &banner_rc, self.gdi.br_bg_card);
         let _ = FrameRect(hdc, &banner_rc, self.gdi.br_border);
@@ -1882,13 +2298,14 @@ impl GuiState {
         let inner_right = banner_rc.right - self.scale(10);
 
         // Banner Row 1: State + Idle duration + Sensor health
-        let row1_top = banner_rc.top + self.scale(4);
-        let row1_bottom = row1_top + self.scale(19);
+        let row1_top = banner_rc.top + self.scale(5);
+        let row1_bottom = row1_top + self.scale(20);
 
-        let (state_label, state_clr) = if snap.paused {
-            ("WSTRZYMANO (PAUZA)", CLR_ACCENT_AMBER_TEXT)
-        } else {
-            ("MONITOROWANIE AKTYWNE", CLR_ACCENT_GREEN)
+        let (state_label, state_clr) = match (snap.paused, lang) {
+            (true, Lang::Pl) => ("WSTRZYMANO (PAUZA)", CLR_ACCENT_AMBER_TEXT),
+            (true, Lang::En) => ("PAUSED", CLR_ACCENT_AMBER_TEXT),
+            (false, Lang::Pl) => ("MONITOROWANIE AKTYWNE", CLR_ACCENT_GREEN),
+            (false, Lang::En) => ("MONITORING ACTIVE", CLR_ACCENT_GREEN),
         };
         let mut x_cursor = inner_left;
         x_cursor = self.draw_text_segment(
@@ -1903,8 +2320,11 @@ impl GuiState {
         );
         x_cursor += self.scale(18);
 
-        let idle_str = format!("Czas bezczynności: {}", format_idle_pl(snap.idle_secs));
-        let _ = self.draw_text_segment(
+        let idle_str = match lang {
+            Lang::Pl => format!("Czas bezczynności: {}", format_idle(snap.idle_secs, lang)),
+            Lang::En => format!("Idle time: {}", format_idle(snap.idle_secs, lang)),
+        };
+        x_cursor = self.draw_text_segment(
             hdc,
             self.gdi.font_banner,
             CLR_ACCENT_CYAN_TEXT,
@@ -1921,12 +2341,12 @@ impl GuiState {
             if snap.inputmon_alive { "OK" } else { "init" }
         );
         let mut sensor_rc = RECT {
-            left: inner_left + self.scale(380),
+            left: x_cursor + self.scale(16),
             top: row1_top,
             right: inner_right,
             bottom: row1_bottom,
         };
-        if sensor_rc.right > sensor_rc.left {
+        if sensor_rc.right > sensor_rc.left + self.scale(60) {
             let _ = SelectObject(hdc, self.gdi.font_ui);
             let _ = SetTextColor(hdc, CLR_TEXT_SECONDARY);
             let wide = to_wide(&sensors_str);
@@ -1935,15 +2355,19 @@ impl GuiState {
                 wide.as_ptr(),
                 -1,
                 &mut sensor_rc,
-                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
             );
         }
 
-        // Banner Row 2: Diagnoza kliknięć counters
-        let row2_top = row1_bottom + self.scale(1);
-        let row2_bottom = row2_top + self.scale(18);
+        // Banner Row 2: Click diagnosis counters
+        let row2_top = row1_bottom + self.scale(2);
+        let row2_bottom = row2_top + self.scale(19);
         let mut x2 = inner_left;
 
+        let diag_prefix = match lang {
+            Lang::Pl => "Diagnoza kliknięć:  ",
+            Lang::En => "Click diagnosis:  ",
+        };
         x2 = self.draw_text_segment(
             hdc,
             self.gdi.font_bold,
@@ -1952,10 +2376,13 @@ impl GuiState {
             row2_top,
             row2_bottom,
             inner_right,
-            "Diagnoza kliknięć:  ",
+            diag_prefix,
         );
 
-        let touch_txt = format!("Dotyk (Ekran): {}", snap.touch_clicks_count);
+        let touch_txt = match lang {
+            Lang::Pl => format!("Dotyk (Ekran): {}", snap.touch_clicks_count),
+            Lang::En => format!("Touch (Screen): {}", snap.touch_clicks_count),
+        };
         let touch_clr = if snap.touch_clicks_count > 0 {
             CLR_ACCENT_RED_TEXT
         } else {
@@ -2009,7 +2436,10 @@ impl GuiState {
             "   |   ",
         );
 
-        let hid_txt = format!("Mysz HID: {}", snap.hardware_mouse_clicks_count);
+        let hid_txt = match lang {
+            Lang::Pl => format!("Mysz HID: {}", snap.hardware_mouse_clicks_count),
+            Lang::En => format!("HID Mouse: {}", snap.hardware_mouse_clicks_count),
+        };
         x2 = self.draw_text_segment(
             hdc,
             self.gdi.font_ui,
@@ -2031,7 +2461,10 @@ impl GuiState {
             "   |   ",
         );
 
-        let bot_txt = format!("Dół ekranu: {}", snap.bottom_screen_events_count);
+        let bot_txt = match lang {
+            Lang::Pl => format!("Dół ekranu: {}", snap.bottom_screen_events_count),
+            Lang::En => format!("Bottom screen: {}", snap.bottom_screen_events_count),
+        };
         let bot_clr = if snap.bottom_screen_events_count > 0 {
             CLR_ACCENT_ORANGE
         } else {
@@ -2048,10 +2481,11 @@ impl GuiState {
             &bot_txt,
         );
 
-        // Banner Row 3: Dynamic Polish diagnostic hint
-        let row3_top = row2_bottom + self.scale(1);
-        let row3_bottom = banner_rc.bottom - self.scale(3);
-        let (verdict_txt, verdict_clr) = diagnostic_verdict_pl(
+        // Banner Row 3: Dynamic bilingual diagnostic hint
+        let row3_top = row2_bottom + self.scale(2);
+        let row3_bottom = banner_rc.bottom - self.scale(4);
+        let (verdict_txt, verdict_clr) = diagnostic_verdict(
+            lang,
             snap.touch_clicks_count,
             snap.injected_clicks_count,
             snap.bottom_screen_events_count,
@@ -2074,9 +2508,9 @@ impl GuiState {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
 
-        // 2. Three Live Mini-Sparkline Cards (CPU %, Dysk R+W/s, Sieć DL+UL/s)
-        let cards_top = self.scale(76);
-        let cards_bottom = hdr_h - self.scale(4);
+        // 2. Three Live Mini-Sparkline Cards
+        let cards_top = self.scale(84);
+        let cards_bottom = hdr_h - self.scale(2);
         let card_gap = self.scale(8);
         let avail_w = (w - 2 * pad - 2 * card_gap).max(120);
         let c1_w = avail_w / 3;
@@ -2139,10 +2573,14 @@ impl GuiState {
             .iter()
             .map(|v| ((*v as f32) / disk_max).clamp(0.0, 1.0))
             .collect();
+        let disk_title = match lang {
+            Lang::Pl => "Dysk R+W/s",
+            Lang::En => "Disk R+W/s",
+        };
         self.paint_sparkline_card(
             hdc,
             rc_disk,
-            "Dysk R+W/s",
+            disk_title,
             &disk_val_str,
             CLR_SPARK_DISK_LINE,
             &disk_norm,
@@ -2166,10 +2604,14 @@ impl GuiState {
             .iter()
             .map(|v| ((*v as f32) / net_max).clamp(0.0, 1.0))
             .collect();
+        let net_title = match lang {
+            Lang::Pl => "Sieć DL+UL/s",
+            Lang::En => "Network DL+UL/s",
+        };
         self.paint_sparkline_card(
             hdc,
             rc_net,
-            "Sieć DL+UL/s",
+            net_title,
             &net_val_str,
             CLR_SPARK_NET_LINE,
             &net_norm,
@@ -2339,6 +2781,7 @@ impl GuiState {
         let rc = dis.rc_item;
         let id = dis.ctl_id as usize;
         let pressed = (dis.item_state & ODS_SELECTED) != 0;
+        let lang = self.lang.get();
         let snap = self.header_snap.borrow().clone();
 
         let _ = SetBkMode(hdc, TRANSPARENT);
@@ -2347,7 +2790,10 @@ impl GuiState {
             IDC_BTN_ARM | IDC_BTN_PAUSE | IDC_BTN_SAVE => {
                 let (label, bg_br, border_br, text_clr) = match id {
                     IDC_BTN_ARM => (
-                        "Uzbrój / Wyczyść",
+                        match lang {
+                            Lang::Pl => "Uzbrój / Wyczyść",
+                            Lang::En => "Arm / Clear",
+                        },
                         if pressed {
                             self.gdi.br_bg_btn_pressed
                         } else {
@@ -2359,7 +2805,10 @@ impl GuiState {
                     IDC_BTN_PAUSE => {
                         if snap.paused {
                             (
-                                "Wznów (PAUZA)",
+                                match lang {
+                                    Lang::Pl => "Wznów (PAUZA)",
+                                    Lang::En => "Resume (PAUSED)",
+                                },
                                 if pressed {
                                     self.gdi.br_bg_btn_pressed
                                 } else {
@@ -2370,7 +2819,10 @@ impl GuiState {
                             )
                         } else {
                             (
-                                "Pauza / Wznów",
+                                match lang {
+                                    Lang::Pl => "Pauza / Wznów",
+                                    Lang::En => "Pause / Resume",
+                                },
                                 if pressed {
                                     self.gdi.br_bg_btn_pressed
                                 } else {
@@ -2382,7 +2834,10 @@ impl GuiState {
                         }
                     }
                     _ => (
-                        "Zapisz raport .txt",
+                        match lang {
+                            Lang::Pl => "Zapisz raport .txt",
+                            Lang::En => "Save .txt Report",
+                        },
                         if pressed {
                             self.gdi.br_bg_btn_pressed
                         } else {
@@ -2413,10 +2868,19 @@ impl GuiState {
                 let (checked, label) = if id == IDC_CHK_IDLE {
                     (
                         snap.only_idle_filter,
-                        format!("Tylko w Idle (>= {}s)", snap.idle_threshold_secs),
+                        match lang {
+                            Lang::Pl => format!("Tylko w Idle (>= {}s)", snap.idle_threshold_secs),
+                            Lang::En => format!("Idle only (>= {}s)", snap.idle_threshold_secs),
+                        },
                     )
                 } else {
-                    (snap.log_mouse_moves, "Loguj ruchy myszy".to_string())
+                    (
+                        snap.log_mouse_moves,
+                        match lang {
+                            Lang::Pl => "Loguj ruchy myszy".to_string(),
+                            Lang::En => "Log mouse moves".to_string(),
+                        },
+                    )
                 };
 
                 let _ = FillRect(hdc, &rc, self.gdi.br_bg_main);
@@ -2489,18 +2953,30 @@ impl GuiState {
             }
 
             IDC_TAB_INPUTS | IDC_TAB_SPIKES | IDC_TAB_PROCS => {
-                let (tab_kind, title) = match id {
-                    IDC_TAB_INPUTS => (
+                let (tab_kind, title) = match (id, lang) {
+                    (IDC_TAB_INPUTS, Lang::Pl) => (
                         ViewTab::Inputs,
                         format!("Kliknięcia i Mysz ({})", snap.inputs_count),
                     ),
-                    IDC_TAB_SPIKES => (
+                    (IDC_TAB_INPUTS, Lang::En) => (
+                        ViewTab::Inputs,
+                        format!("Clicks & Mouse ({})", snap.inputs_count),
+                    ),
+                    (IDC_TAB_SPIKES, Lang::Pl) => (
                         ViewTab::Spikes,
                         format!("Nagłe Skoki: CPU / Dysk / Sieć ({})", snap.spikes_count),
                     ),
-                    _ => (
+                    (IDC_TAB_SPIKES, Lang::En) => (
+                        ViewTab::Spikes,
+                        format!("Resource Spikes: CPU / Disk / Net ({})", snap.spikes_count),
+                    ),
+                    (_, Lang::Pl) => (
                         ViewTab::Processes,
                         format!("Procesy na żywo ({})", snap.procs_count),
+                    ),
+                    (_, Lang::En) => (
+                        ViewTab::Processes,
+                        format!("Live Processes ({})", snap.procs_count),
                     ),
                 };
                 let is_active = self.active_tab.get() == tab_kind;
@@ -2553,6 +3029,230 @@ impl GuiState {
                 1
             }
 
+            IDC_BTN_LANG_PL | IDC_BTN_LANG_EN => {
+                let target_lang = if id == IDC_BTN_LANG_PL {
+                    Lang::Pl
+                } else {
+                    Lang::En
+                };
+                let is_active = lang == target_lang;
+                let label = if id == IDC_BTN_LANG_PL { "PL" } else { "EN" };
+
+                let bg = if is_active {
+                    self.gdi.br_row_selected
+                } else if pressed {
+                    self.gdi.br_bg_btn_pressed
+                } else {
+                    self.gdi.br_bg_tab_inactive
+                };
+                let border = if is_active {
+                    self.gdi.br_accent_blue
+                } else {
+                    self.gdi.br_border
+                };
+                let _ = FillRect(hdc, &rc, bg);
+                let _ = FrameRect(hdc, &rc, border);
+
+                let _ = SelectObject(
+                    hdc,
+                    if is_active {
+                        self.gdi.font_bold
+                    } else {
+                        self.gdi.font_ui
+                    },
+                );
+                let _ = SetTextColor(
+                    hdc,
+                    if is_active {
+                        CLR_TEXT_PRIMARY
+                    } else {
+                        CLR_TEXT_SECONDARY
+                    },
+                );
+                let wide = to_wide(label);
+                let mut text_rc = rc;
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                1
+            }
+
+            IDC_LISTVIEW => {
+                if dis.item_id == u32::MAX {
+                    return 0;
+                }
+                let row_idx = dis.item_id as usize;
+                let tab = self.active_tab.get();
+                let row_data = {
+                    let meta = self.table_meta.borrow();
+                    if row_idx >= meta.row_ids.len() {
+                        None
+                    } else {
+                        let hl = meta
+                            .row_highlights
+                            .get(row_idx)
+                            .copied()
+                            .unwrap_or(RowHighlight::Normal);
+                        let cells = meta.cached_cells.get(row_idx).cloned().unwrap_or_default();
+                        Some((hl, cells))
+                    }
+                };
+                let Some((hl, cells)) = row_data else {
+                    return 0;
+                };
+
+                let selected = (dis.item_state & ODS_SELECTED) != 0;
+                let bg_br = if selected {
+                    self.gdi.br_row_selected
+                } else {
+                    match hl {
+                        RowHighlight::Normal => {
+                            if row_idx % 2 == 0 {
+                                self.gdi.br_row_even
+                            } else {
+                                self.gdi.br_row_odd
+                            }
+                        }
+                        RowHighlight::TouchOrBottomIdle => self.gdi.br_row_touch,
+                        RowHighlight::BottomZone => self.gdi.br_row_bottom,
+                        RowHighlight::SoftwareInjected => self.gdi.br_row_injected,
+                        RowHighlight::SpikeCpu => self.gdi.br_row_spike_cpu,
+                        RowHighlight::SpikeDisk => self.gdi.br_row_spike_disk,
+                        RowHighlight::SpikeNet => self.gdi.br_row_spike_net,
+                        RowHighlight::ProcessHot => self.gdi.br_row_proc_hot,
+                    }
+                };
+                let _ = FillRect(hdc, &rc, bg_br);
+
+                let accent_br = match hl {
+                    RowHighlight::Normal => None,
+                    RowHighlight::TouchOrBottomIdle => Some(self.gdi.br_accent_red),
+                    RowHighlight::BottomZone => Some(self.gdi.br_accent_amber),
+                    RowHighlight::SoftwareInjected => Some(self.gdi.br_accent_purple),
+                    RowHighlight::SpikeCpu => Some(self.gdi.br_accent_blue),
+                    RowHighlight::SpikeDisk => Some(self.gdi.br_accent_green),
+                    RowHighlight::SpikeNet => Some(self.gdi.br_accent_amber),
+                    RowHighlight::ProcessHot => Some(self.gdi.br_accent_blue_hot),
+                };
+                if let Some(abr) = accent_br {
+                    let bar_rc = RECT {
+                        left: rc.left,
+                        top: rc.top,
+                        right: (rc.left + self.scale(3)).min(rc.right),
+                        bottom: rc.bottom,
+                    };
+                    let _ = FillRect(hdc, &bar_rc, abr);
+                }
+
+                let old_pen = if selected {
+                    let p = SelectObject(hdc, self.gdi.pen_row_selected_edge);
+                    let _ = MoveToEx(hdc, rc.left, rc.top, null_mut());
+                    let _ = LineTo(hdc, rc.right, rc.top);
+                    let _ = MoveToEx(hdc, rc.left, rc.bottom - 1, null_mut());
+                    let _ = LineTo(hdc, rc.right, rc.bottom - 1);
+                    p
+                } else {
+                    let p = SelectObject(hdc, self.gdi.pen_row_border);
+                    let _ = MoveToEx(hdc, rc.left, rc.bottom - 1, null_mut());
+                    let _ = LineTo(hdc, rc.right, rc.bottom - 1);
+                    p
+                };
+                let _ = SelectObject(hdc, old_pen);
+
+                let (base_fg, _) = hl.colors(row_idx);
+                let pad_x = self.scale(8);
+                let mut cur_x = rc.left;
+                let specs = tab_columns(tab, lang);
+                let col_count = specs.len().max(cells.len());
+
+                for col_idx in 0..col_count {
+                    let col_w = SendMessageW(dis.hwnd_item, LVM_GETCOLUMNWIDTH, col_idx, 0) as i32;
+                    if col_w <= 0 {
+                        continue;
+                    }
+                    let cell_left = cur_x + pad_x;
+                    let cell_right = cur_x + col_w - pad_x;
+                    cur_x += col_w;
+
+                    if cell_right <= cell_left {
+                        continue;
+                    }
+                    let Some(text) = cells.get(col_idx) else {
+                        continue;
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+
+                    let is_right = specs
+                        .get(col_idx)
+                        .map(|c| (c.fmt & LVCFMT_RIGHT) != 0)
+                        .unwrap_or(false);
+                    let align = if is_right { DT_RIGHT } else { DT_LEFT };
+
+                    let (font, fg_clr) = match (tab, col_idx) {
+                        (ViewTab::Inputs, 0) | (ViewTab::Spikes, 0) => (
+                            self.gdi.font_ui,
+                            if selected {
+                                CLR_TEXT_PRIMARY
+                            } else {
+                                CLR_TEXT_SECONDARY
+                            },
+                        ),
+                        (ViewTab::Inputs, 3) => (
+                            self.gdi.font_bold,
+                            if hl == RowHighlight::Normal {
+                                CLR_TEXT_PRIMARY
+                            } else {
+                                hl.semantic_text_color()
+                            },
+                        ),
+                        (ViewTab::Inputs, 2) if hl != RowHighlight::Normal => {
+                            (self.gdi.font_bold, hl.semantic_text_color())
+                        }
+                        (ViewTab::Spikes, 2) => (self.gdi.font_bold, hl.semantic_text_color()),
+                        (ViewTab::Spikes, 3) => (self.gdi.font_bold, CLR_TEXT_PRIMARY),
+                        (ViewTab::Processes, 1) if hl == RowHighlight::ProcessHot => {
+                            (self.gdi.font_bold, CLR_TEXT_PRIMARY)
+                        }
+                        (ViewTab::Processes, 2) if hl == RowHighlight::ProcessHot => {
+                            (self.gdi.font_bold, CLR_ACCENT_CYAN_TEXT)
+                        }
+                        _ => (
+                            self.gdi.font_ui,
+                            if selected {
+                                CLR_TEXT_PRIMARY
+                            } else {
+                                base_fg
+                            },
+                        ),
+                    };
+
+                    let _ = SelectObject(hdc, font);
+                    let _ = SetTextColor(hdc, fg_clr);
+                    let mut cell_rc = RECT {
+                        left: cell_left,
+                        top: rc.top,
+                        right: cell_right,
+                        bottom: rc.bottom - 1,
+                    };
+                    let wide = to_wide(text);
+                    let _ = DrawTextW(
+                        hdc,
+                        wide.as_ptr(),
+                        -1,
+                        &mut cell_rc,
+                        align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+
+                1
+            }
+
             _ => 0,
         }
     }
@@ -2565,9 +3265,11 @@ impl GuiState {
             IDC_BTN_ARM => {
                 self.ctx.reset_and_arm(get_tick_ms());
                 self.table_meta.borrow_mut().selected_id = None;
-                self.set_inspector_text(
-                    "Liczniki i logi zostały wyczyszczone. Komputer uzbrojony — pozostaw go w bezczynności bez dotykania myszy i ekranu.",
-                );
+                let msg = match self.lang.get() {
+                    Lang::Pl => "Liczniki i logi zostały wyczyszczone. Komputer uzbrojony — pozostaw go w bezczynności bez dotykania myszy i ekranu.",
+                    Lang::En => "Counters and logs cleared. PC armed — leave it idle without touching the mouse or screen.",
+                };
+                self.set_inspector_text(msg);
                 self.refresh_ui(true);
             }
             IDC_BTN_PAUSE => {
@@ -2595,8 +3297,41 @@ impl GuiState {
             IDC_TAB_INPUTS => self.switch_tab(ViewTab::Inputs),
             IDC_TAB_SPIKES => self.switch_tab(ViewTab::Spikes),
             IDC_TAB_PROCS => self.switch_tab(ViewTab::Processes),
+            IDC_BTN_LANG_PL => self.set_language(Lang::Pl),
+            IDC_BTN_LANG_EN => self.set_language(Lang::En),
             _ => {}
         }
+    }
+
+    unsafe fn set_language(&self, lang: Lang) {
+        if self.lang.get() == lang {
+            return;
+        }
+        self.lang.set(lang);
+
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_null() {
+            let wide_title = to_wide(Self::window_title(lang));
+            let _ = SetWindowTextW(hwnd, wide_title.as_ptr());
+        }
+
+        self.rebuild_listview_columns();
+        self.refresh_ui(true);
+
+        if self.table_meta.borrow().selected_id.is_none() {
+            self.set_inspector_text(Self::default_inspector_prompt(lang));
+        }
+
+        let _ = InvalidateRect(self.hwnd_btn_arm.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_pause.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_save.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_chk_idle.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_chk_moves.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_lang_pl.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_lang_en.get(), null(), 0);
     }
 
     unsafe fn switch_tab(&self, tab: ViewTab) {
@@ -2604,6 +3339,8 @@ impl GuiState {
             return;
         }
         self.active_tab.set(tab);
+        self.table_meta.borrow_mut().selected_id = None;
+        self.set_inspector_text(Self::default_inspector_prompt(self.lang.get()));
         self.rebuild_listview_columns();
         self.refresh_ui(true);
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
@@ -2617,20 +3354,59 @@ impl GuiState {
             NM_CUSTOMDRAW => {
                 let lvcd = &mut *(l_param as *mut NMLVCUSTOMDRAW);
                 match lvcd.nmcd.dw_draw_stage {
-                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
-                    CDDS_ITEMPREPAINT => {
-                        let row_idx = lvcd.nmcd.dw_item_spec;
-                        let hl = self
-                            .table_meta
-                            .borrow()
-                            .row_highlights
-                            .get(row_idx)
-                            .copied()
-                            .unwrap_or(RowHighlight::Normal);
-                        let (fg, bg) = hl.colors(row_idx);
-                        lvcd.clr_text = fg;
-                        lvcd.clr_text_bk = bg;
-                        CDRF_NEWFONT
+                    CDDS_PREPAINT => CDRF_NOTIFYPOSTPAINT,
+                    CDDS_POSTPAINT => {
+                        let is_empty = self.table_meta.borrow().row_ids.is_empty();
+                        if is_empty {
+                            let hdr_h = {
+                                let hwnd_hdr = self.hwnd_list_header.get();
+                                let mut hdr_rc = RECT::default();
+                                if !hwnd_hdr.is_null() && GetClientRect(hwnd_hdr, &mut hdr_rc) != 0
+                                {
+                                    (hdr_rc.bottom - hdr_rc.top).max(self.scale(24))
+                                } else {
+                                    self.scale(26)
+                                }
+                            };
+                            let mut text_rc = lvcd.nmcd.rc;
+                            text_rc.top += hdr_h + self.scale(18);
+                            text_rc.left += self.scale(24);
+                            text_rc.right -= self.scale(24);
+                            if text_rc.bottom > text_rc.top && text_rc.right > text_rc.left {
+                                let msg = match (self.active_tab.get(), self.lang.get()) {
+                                    (ViewTab::Inputs, Lang::Pl) => {
+                                        "Brak zarejestrowanych zdarzeń myszy ani dotyku spełniających bieżący filtr."
+                                    }
+                                    (ViewTab::Inputs, Lang::En) => {
+                                        "No mouse or touch events recorded matching the active filter."
+                                    }
+                                    (ViewTab::Spikes, Lang::Pl) => {
+                                        "Brak wykrytych nagłych skoków CPU / Dysku / Sieci w tej sesji."
+                                    }
+                                    (ViewTab::Spikes, Lang::En) => {
+                                        "No sudden CPU / Disk / Network spikes detected in this session."
+                                    }
+                                    (ViewTab::Processes, Lang::Pl) => {
+                                        "Zbieranie migawki aktywnych procesów..."
+                                    }
+                                    (ViewTab::Processes, Lang::En) => {
+                                        "Collecting active processes snapshot..."
+                                    }
+                                };
+                                let _ = SetBkMode(lvcd.nmcd.hdc, TRANSPARENT);
+                                let _ = SelectObject(lvcd.nmcd.hdc, self.gdi.font_ui);
+                                let _ = SetTextColor(lvcd.nmcd.hdc, CLR_TEXT_SECONDARY);
+                                let wide = to_wide(msg);
+                                let _ = DrawTextW(
+                                    lvcd.nmcd.hdc,
+                                    wide.as_ptr(),
+                                    -1,
+                                    &mut text_rc,
+                                    DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+                                );
+                            }
+                        }
+                        CDRF_DODEFAULT
                     }
                     _ => CDRF_DODEFAULT,
                 }
@@ -2757,7 +3533,8 @@ impl GuiState {
     }
 
     unsafe fn save_report_dialog(&self) {
-        let raw_report = self.ctx.export_report_pl();
+        let lang = self.lang.get();
+        let raw_report = self.ctx.export_report(lang);
         // Ensure standard Windows CRLF line endings without doubling existing CRLF
         let normalized = raw_report.replace("\r\n", "\n").replace('\n', "\r\n");
 
@@ -2767,7 +3544,11 @@ impl GuiState {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let default_path = base_dir.join("raport-idle-guardian.txt");
+        let default_filename = match lang {
+            Lang::Pl => "raport-idle-guardian.txt",
+            Lang::En => "idle-guardian-report.txt",
+        };
+        let default_path = base_dir.join(default_filename);
         let default_str = default_path.to_string_lossy();
 
         let mut file_buf = [0u16; 1024];
@@ -2775,12 +3556,17 @@ impl GuiState {
             file_buf[i] = code;
         }
 
-        let filter: Vec<u16> =
-            "Pliki tekstowe (*.txt)\0*.txt\0Wszystkie pliki (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
+        let filter: Vec<u16> = match lang {
+            Lang::Pl => "Pliki tekstowe (*.txt)\0*.txt\0Wszystkie pliki (*.*)\0*.*\0\0",
+            Lang::En => "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0",
+        }
+        .encode_utf16()
+        .collect();
         let def_ext = to_wide("txt");
-        let dlg_title = to_wide("Zapisz raport diagnostyczny — Idle Strażnik");
+        let dlg_title = to_wide(match lang {
+            Lang::Pl => "Zapisz raport diagnostyczny — Idle Strażnik",
+            Lang::En => "Save diagnostic report — Idle Guardian",
+        });
 
         let mut ofn = OPENFILENAMEW {
             l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -2822,14 +3608,29 @@ impl GuiState {
             default_path
         };
 
-        let caption = to_wide("Idle Strażnik — Raport diagnostyczny");
+        let caption = to_wide(match lang {
+            Lang::Pl => "Idle Strażnik — Raport diagnostyczny",
+            Lang::En => "Idle Guardian — Diagnostic Report",
+        });
         match std::fs::write(&chosen_path, normalized.as_bytes()) {
             Ok(()) => {
-                let msg = format!(
-                    "Raport diagnostyczny został zapisany pomyślnie:\r\n\r\n{}",
-                    chosen_path.display()
-                );
-                self.set_inspector_text(&format!("Zapisano raport: {}", chosen_path.display()));
+                let (msg, insp_msg) = match lang {
+                    Lang::Pl => (
+                        format!(
+                            "Raport diagnostyczny został zapisany pomyślnie:\r\n\r\n{}",
+                            chosen_path.display()
+                        ),
+                        format!("Zapisano raport: {}", chosen_path.display()),
+                    ),
+                    Lang::En => (
+                        format!(
+                            "Diagnostic report saved successfully:\r\n\r\n{}",
+                            chosen_path.display()
+                        ),
+                        format!("Report saved: {}", chosen_path.display()),
+                    ),
+                };
+                self.set_inspector_text(&insp_msg);
                 let wide_msg = to_wide(&msg);
                 let _ = MessageBoxW(
                     self.hwnd.get(),
@@ -2839,11 +3640,18 @@ impl GuiState {
                 );
             }
             Err(err) => {
-                let msg = format!(
-                    "Nie udało się zapisać raportu pod ścieżką:\r\n{}\r\n\r\nBłąd: {}",
-                    chosen_path.display(),
-                    err
-                );
+                let msg = match lang {
+                    Lang::Pl => format!(
+                        "Nie udało się zapisać raportu pod ścieżką:\r\n{}\r\n\r\nBłąd: {}",
+                        chosen_path.display(),
+                        err
+                    ),
+                    Lang::En => format!(
+                        "Failed to save the report to:\r\n{}\r\n\r\nError: {}",
+                        chosen_path.display(),
+                        err
+                    ),
+                };
                 let wide_msg = to_wide(&msg);
                 let _ = MessageBoxW(
                     self.hwnd.get(),
@@ -2944,8 +3752,19 @@ unsafe extern "system" fn main_wnd_proc(
         WM_GETMINMAXINFO => {
             if l_param != 0 {
                 let mmi = &mut *(l_param as *mut MINMAXINFO);
-                mmi.pt_min_track_size.x = state.scale(760);
-                mmi.pt_min_track_size.y = state.scale(500);
+                mmi.pt_min_track_size.x = state.scale(860);
+                mmi.pt_min_track_size.y = state.scale(540);
+            }
+            0
+        }
+
+        WM_MEASUREITEM => {
+            if l_param != 0 {
+                let mis = &mut *(l_param as *mut MEASUREITEMSTRUCT);
+                if mis.ctl_id as usize == IDC_LISTVIEW {
+                    mis.item_height = state.scale(26).max(18) as u32;
+                    return 1;
+                }
             }
             0
         }
@@ -3039,6 +3858,11 @@ unsafe extern "system" fn main_wnd_proc(
 }
 
 pub fn run_gui(ctx: Arc<SharedContext>) -> Result<(), String> {
+    let opts = ctx.launch_options();
+    run_gui_with_options(ctx, opts)
+}
+
+pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDPIAware();
 
@@ -3069,6 +3893,8 @@ pub fn run_gui(ctx: Arc<SharedContext>) -> Result<(), String> {
 
         let gdi = GdiResources::create(dpi);
         let bg_brush = gdi.br_bg_main;
+        let now_tick = get_tick_ms();
+        let preview_idle_secs = ctx.current_idle_secs(now_tick);
 
         let state = Box::new(GuiState {
             ctx: ctx.clone(),
@@ -3084,12 +3910,18 @@ pub fn run_gui(ctx: Arc<SharedContext>) -> Result<(), String> {
             hwnd_tab_inputs: Cell::new(null_mut()),
             hwnd_tab_spikes: Cell::new(null_mut()),
             hwnd_tab_procs: Cell::new(null_mut()),
+            hwnd_btn_lang_pl: Cell::new(null_mut()),
+            hwnd_btn_lang_en: Cell::new(null_mut()),
             hwnd_list: Cell::new(null_mut()),
             hwnd_list_header: Cell::new(null_mut()),
             orig_list_wndproc: Cell::new(0),
             hwnd_inspector: Cell::new(null_mut()),
-            active_tab: Cell::new(ViewTab::Inputs),
-            start_tick_ms: get_tick_ms(),
+            active_tab: Cell::new(opts.initial_tab),
+            lang: Cell::new(opts.initial_lang),
+            initial_select_row: Cell::new(opts.initial_select_row),
+            preview_mode: opts.preview_mode,
+            preview_idle_secs,
+            start_tick_ms: now_tick,
             timer_ticks: Cell::new(0),
             autoclose_ms: Cell::new(autoclose_ms),
             autoclose_scheduled: Cell::new(false),
@@ -3117,16 +3949,29 @@ pub fn run_gui(ctx: Arc<SharedContext>) -> Result<(), String> {
             let err = GetLastError();
             if err != 1410 {
                 return Err(format!(
-                    "RegisterClassExW nie powiodło się (kod Win32: {})",
+                    "RegisterClassExW failed (Win32 code: {})",
                     err
                 ));
             }
         }
 
-        let win_w = state.scale(920);
-        let win_h = state.scale(620);
         let scr_w = GetSystemMetrics(SM_CXSCREEN);
         let scr_h = GetSystemMetrics(SM_CYSCREEN);
+        let desired_w = state.scale(1160);
+        let desired_h = state.scale(720);
+        let max_w = if scr_w > 0 {
+            (scr_w * 92 / 100).max(640)
+        } else {
+            desired_w
+        };
+        let max_h = if scr_h > 0 {
+            (scr_h * 92 / 100).max(480)
+        } else {
+            desired_h
+        };
+        let win_w = desired_w.min(max_w).max(state.scale(860).min(max_w));
+        let win_h = desired_h.min(max_h).max(state.scale(540).min(max_h));
+
         let pos_x = if scr_w > win_w {
             (scr_w - win_w) / 2
         } else {
@@ -3138,9 +3983,7 @@ pub fn run_gui(ctx: Arc<SharedContext>) -> Result<(), String> {
             24
         };
 
-        let title = to_wide(
-            "Idle Strażnik — Monitor Bezczynności, Kliknięć (Dotyk vs Program) i Skoków Zasobów",
-        );
+        let title = to_wide(GuiState::window_title(opts.initial_lang));
         let state_ptr = &*state as *const GuiState as *mut c_void;
 
         let hwnd = CreateWindowExW(
@@ -3200,6 +4043,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<WNDCLASSEXW>(), 80);
         assert_eq!(std::mem::size_of::<MSG>(), 48);
         assert_eq!(std::mem::size_of::<DRAWITEMSTRUCT>(), 64);
+        assert_eq!(std::mem::size_of::<MEASUREITEMSTRUCT>(), 32);
         assert_eq!(std::mem::size_of::<NMHDR>(), 24);
         assert_eq!(std::mem::size_of::<NMCUSTOMDRAW>(), 80);
         assert_eq!(std::mem::size_of::<NMLVCUSTOMDRAW>(), 136);
@@ -3213,8 +4057,12 @@ mod tests {
         assert_eq!(format_idle_pl(5), "0m 05s");
         assert_eq!(format_idle_pl(125), "2m 05s");
         assert_eq!(format_idle_pl(3665), "1g 01m 05s");
-        assert_eq!(format_idle_short(42), "42s");
-        assert_eq!(format_idle_short(125), "2m 05s");
+        assert_eq!(format_idle_short(42, Lang::Pl), "42s");
+        assert_eq!(format_idle_short(125, Lang::Pl), "2m 05s");
+        assert_eq!(format_idle_short(3665, Lang::Pl), "1g 01m");
+
+        assert_eq!(format_idle(3665, Lang::En), "1h 01m 05s");
+        assert_eq!(format_idle_short(3665, Lang::En), "1h 01m");
 
         let (v_touch, _) = diagnostic_verdict_pl(2, 0, 1, 0);
         assert!(v_touch.contains("digitizera dotykowego"));
@@ -3224,5 +4072,36 @@ mod tests {
 
         let (v_idle, _) = diagnostic_verdict_pl(0, 0, 0, 0);
         assert!(v_idle.contains("Oczekiwanie"));
+
+        let (v_touch_en, _) = diagnostic_verdict(Lang::En, 2, 0, 1, 0);
+        assert!(v_touch_en.contains("ghost touch"));
+
+        let (v_inj_en, _) = diagnostic_verdict(Lang::En, 0, 3, 0, 0);
+        assert!(v_inj_en.contains("SendInput"));
+
+        let (v_idle_en, _) = diagnostic_verdict(Lang::En, 0, 0, 0, 0);
+        assert!(v_idle_en.contains("Waiting"));
+    }
+
+    #[test]
+    fn test_fit_column_widths_distribution() {
+        let mins = [74, 64, 88, 120, 135, 125, 140];
+        let weights = [1, 1, 2, 3, 4, 4, 7];
+        let min_sum: i32 = mins.iter().sum();
+
+        let widths = fit_column_widths(1120, &mins, &weights);
+        assert_eq!(widths.len(), mins.len());
+        assert_eq!(widths.iter().sum::<i32>(), 1120);
+        for (w, m) in widths.iter().zip(mins.iter()) {
+            assert!(w >= m);
+        }
+
+        // Exact minimum width when avail_w <= min_sum
+        let narrow = fit_column_widths(500, &mins, &weights);
+        assert_eq!(narrow.iter().sum::<i32>(), min_sum);
+
+        // Large width without overflow
+        let wide = fit_column_widths(3840, &mins, &weights);
+        assert_eq!(wide.iter().sum::<i32>(), 3840);
     }
 }

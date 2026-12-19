@@ -1,8 +1,8 @@
 [package]
 name = "idle-guardian"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Idle Strażnik — ultralekki monitor skoków CPU/dysku/sieci w bezczynności oraz źródła kliknięć (Dotyk vs SendInput vs Mysz HID) bez logowania klawiatury"
+description = "Idle Guardian (Idle Strażnik) — ultra-lightweight Windows diagnostic monitor for idle Ghost Touch vs SendInput vs HID mouse clicks and CPU/Disk/Network resource spikes with zero keyboard logging"
 
 [[bin]]
 name = "idle-guardian"

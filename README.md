@@ -1,63 +1,138 @@
-# Idle Strażnik (`idle-guardian.exe`)
+# Idle Guardian (`Idle Strażnik`)
 
-Ultralekki, natywny program diagnostyczny dla systemu Windows (napisany w czystym Rust + Win32 FFI, **zero zewnętrznych bibliotek**, znikome obciążenie CPU < 0,05% i 0 B/s zapisu na dysk w trakcie czuwania).
+> **A ~620 KB zero-dependency Windows ghost touch detector, phantom click diagnostics tool, `SendInput` injection detector, and idle CPU / disk / network spike monitor built in pure Rust + Win32 FFI.**
 
-Stworzony specjalnie do wykrywania:
-1. **Kto lub co klika / porusza kursorem w bezczynności** (szczególnie w dolnej części ekranu / na pasku zadań) — jednoznaczne rozróżnienie między **uszkodzonym ekranem dotykowym (Ghost Touch)**, **wstrzyknięciem programowym (`SendInput` / `mouse_event`)** a **fizyczną myszą HID**.
-2. **Nagłych skoków obciążenia CPU, dysku oraz sieci** po kilku minutach bezczynności (wraz z dokładnym procesem `.exe`, PID oraz zdalnymi adresami `IP:Port`).
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6?style=flat-square)](#quickstart--download)
+[![Language](https://img.shields.io/badge/Rust-Pure%20std%20%2B%20Win32%20FFI-orange?style=flat-square)](#building-from-source-offline)
+[![Dependencies](https://img.shields.io/badge/Dependencies-0%20External%20Crates-brightgreen?style=flat-square)](#ultra-lightweight--privacy-guarantees)
+[![Privacy](https://img.shields.io/badge/Privacy-Zero%20Keyboard%20Hooks-success?style=flat-square)](#ultra-lightweight--privacy-guarantees)
+[![UI Language](https://img.shields.io/badge/UI-EN%20%7C%20PL%20Live%20Switch-58A6FF?style=flat-square)](#polish-overview--wersja-polska)
 
-> **Gwarancja prywatności:** Program **nie posiada żadnych hooków klawiatury** i w żaden sposób nie odczytuje ani nie loguje wpisywanych znaków. Monitorowane są wyłącznie zdarzenia wskaźnika (mysz / digitizer dotykowy) oraz liczniki systemowe procesów.
-
----
-
-## Pobieranie gotowego pliku `.exe` (bez instalacji Rusta)
-
-Gotowy, skompilowany plik **`idle-guardian.exe`** dla Windows 10 / 11 (64-bit, `x86_64`) znajduje się w zakładce **[Releases](../../releases/latest)** tego repozytorium:
-* Nie wymaga instalacji ani zewnętrznych bibliotek runtime — wystarczy pobrać `idle-guardian.exe` i uruchomić bezpośrednio na diagnozowanym komputerze.
+**[Download Latest Release (`idle-guardian.exe` v0.2.0)](https://github.com/iokime/idle-guardian/releases/latest)** · **[Diagnostic Guide](#diagnostic-interpretation-guide)** · **[CLI & Offline Build](#cli-flags--offline-build)** · **[Wersja polska (PL)](#polish-overview--wersja-polska)**
 
 ---
 
-## Jak przeprowadzić diagnozę krok po kroku
+## Why Idle Guardian? (Problem & Solution)
 
-1. Uruchom **`idle-guardian.exe`** (najlepiej jako Administrator, jeśli podejrzewasz proces działający z podwyższonymi uprawnieniami lub usługę systemową).
-2. Kliknij przycisk **`[Uzbrój / Wyczyść]`** tuż przed odejściem od komputera i **nie dotykaj myszy ani ekranu** przez kilka–kilkanaście minut (aż do momentu, w którym zwykle pojawiają się samoistne kliknięcia lub skoki użycia zasobów).
-3. Po powrocie kliknij **`[Pauza / Wznów]`**, aby zamrozić stan logów na czas przeglądania, albo kliknij **`[Zapisz raport .txt]`**, aby wyeksportować pełny raport diagnostyczny.
-4. Opcjonalnie zaznacz filtr **`[x] Tylko w Idle (>= 15s)`**, aby ukryć własne ruchy myszy sprzed odejścia od komputera.
+When a Windows laptop or desktop starts clicking on its own while idle—especially along the taskbar or bottom screen edge—or suddenly spins up fans, disk activity, or network traffic minutes after you step away, standard Task Manager views rarely catch the culprit in the act.
+
+**Idle Guardian** (`Idle Strażnik`) solves two forensic Windows diagnostics problems in a single portable executable:
+
+1. **Phantom Click & Cursor Movement Forensics (Ghost Touch vs `SendInput` vs Physical HID Mouse)**
+   - Distinguishes hardware **touchscreen digitizer events** (`MI_WP_SIGNATURE` + RawInput `UsagePage 0x0D` — classic *Ghost Touch* symptoms near the bottom bezel/taskbar) from **programmatic software injections** (`LLMHF_INJECTED` / `LLMHF_LOWER_IL_INJECTED` via `SendInput` / `mouse_event` or zero-handle `WM_INPUT`, correlated with active CPU processes) and **physical HID mouse / touchpad input** (`UsagePage 0x01 / Usage 0x02`).
+   - Highlights bottom-edge screen activity (`BOTTOM (NN%)`) so you can immediately tell whether your touchscreen panel is failing or a background app is hijacking your cursor.
+2. **Idle CPU, Disk & Network EMA Spike Monitor**
+   - Continuously tracks per-process exponential moving averages (EMA) and flags sudden idle resource surges: **CPU** (`>= +6%` above baseline), **Disk I/O** (`>= 512 KB/s` and `>= 2x` baseline), and **Network traffic** (`>= 64 KB/s`) automatically attributed to processes holding active external TCP/UDP `IP:Port` connections.
 
 ---
 
-## Jak interpretować wyniki
+## Visual Tour (`PL | EN` Live Bilingual UI)
 
-### 1. Zakładka „Kliknięcia i Mysz” — Dotyk vs Program vs Mysz HID
+### Clicks & Mouse Forensics (`TOUCH` vs `PROGRAM (SendInput)` vs `MOUSE (HID)`)
 
-| Źródło w tabeli | Co oznacza technicznie | Diagnoza i rozwiązanie |
+![Idle Guardian Clicks and Mouse Forensics in English](docs/screenshots/inputs_en.png)
+
+### Idle Resource Spikes (`CPU` / `DISK` / `NETWORK` + Live Sparklines)
+
+![Idle Guardian Resource Spikes in English](docs/screenshots/spikes_en.png)
+
+---
+
+## Ultra-Lightweight & Privacy Guarantees
+
+Idle Guardian is engineered specifically to remain invisible during idle diagnostics without polluting measurements:
+
+- **~620 KB Single Native `.exe`** — Zero runtime frameworks, zero Electron/WebView2, zero installers.
+- **Zero External Cargo Dependencies** — `[dependencies]` in `Cargo.toml` is completely empty; compiles purely with Rust `std` and direct Win32 `extern "system"` FFI (`kernel32`, `user32`, `gdi32`, `comctl32`, `dwmapi`, `uxtheme`, `comdlg32`, `ntdll`, `iphlpapi`).
+- **Near-Zero Runtime Footprint** — **0% GPU** (pure GDI + native Win32 owner-drawn controls), **<0.05% CPU**, and **0 B/s idle disk I/O** (all telemetry stays in memory until you explicitly click **Save .txt Report**).
+- **Strict Zero-Keylogging Privacy** — Never registers keyboard hooks, keystroke window messages, key-state polling APIs, or keyboard HID RawInput devices. Only pointer/digitizer events and OS process/network counters are inspected.
+
+---
+
+## Diagnostic Interpretation Guide
+
+### 1. Clicks & Mouse Tab — Identifying What Clicked During Idle
+
+| Origin / Badge | Technical Detection Signal | Root Cause & Recommended Fix |
 | :--- | :--- | :--- |
-| **`DOTYK (Ekran)`** / `PIÓRO (Digitizer)` | Zdarzenie posiada sprzętową sygnaturę digitizera Windows (`MI_WP_SIGNATURE = 0xFF5157xx`) oraz pochodzi z urządzenia HID klasy Touch Digitizer (`UsagePage 0x0D`). | **Uszkodzony lub zakłócany ekran dotykowy (Ghost Touch)** — bardzo częsta usterka w panelach dotykowych (zwłaszcza przy dolnej krawędzi ekranu/ramce lub przy wahaniach napięcia zasilacza). Aby potwierdzić i wyeliminować problem: otwórz *Menedżer urządzeń → Urządzenia interfejsu HID → Ekran dotykowy zgodny z HID* i wybierz **Wyłącz urządzenie**. |
-| **`PROGRAM (SendInput)`** | Zdarzenie posiada flagę systemową `LLMHF_INJECTED` / `LLMHF_LOWER_IL_INJECTED` lub zerowy uchwyt urządzenia `WM_INPUT` (`hDevice == 0`). | **Działanie programu w tle** (automatyzacja, nakładka, aktualizator, adware lub zdalny pulpit) sztucznie symulującego kliknięcia/ruchy. Sprawdź kolumnę **Szczegóły / Podejrzany proces**, która wskazuje procesy aktywne na CPU w ułamku sekundy wstrzyknięcia kliknięcia, oraz zakładkę skoków zasobów. |
-| **`MYSZ (Sprzęt HID)`** | Sygnał przyszedł bezpośrednio ze sprzętowego kontrolera HID myszy lub touchpada (`UsagePage 0x01, Usage 0x02`). | **Fizyczny ruch/klik myszy lub touchpada** (np. drgania czujnika optycznego na błyszczącej powierzchni, uszkodzony mikroprzełącznik myszy lub zakłócany touchpad). Odłącz fizyczną mysz USB na czas testu, aby ją wykluczyć. |
+| **`TOUCH (Screen)`** / `PEN (Digitizer)` | Hardware digitizer signature (`MI_WP_SIGNATURE = 0xFF5157xx`) paired with HID Touch Digitizer RawInput (`UsagePage 0x0D`). | **Failing or noisy touchscreen panel (Ghost Touch)**—often triggered near the bottom bezel or by power-adapter interference. Open *Device Manager → Human Interface Devices → HID-compliant touch screen* and choose **Disable device** to confirm and stop phantom clicks. |
+| **`BOTTOM (NN%)`** | Pointer coordinates fall within the lower **18%** of the screen (taskbar / bottom bezel zone). | Counted and highlighted separately in the header banner (`Bottom screen: N`) to isolate edge digitizer faults or taskbar auto-clickers immediately. |
+| **`PROGRAM (SendInput)`** | Low-level mouse hook flags `LLMHF_INJECTED` or `LLMHF_LOWER_IL_INJECTED`, or `WM_INPUT` with `hDevice == 0`. | **Background software automation, overlay, updater, remote desktop, or adware** programmatically calling `SendInput` / `mouse_event`. Check the **Details / Suspect** column and Inspector pane for processes consuming CPU at the exact injection millisecond. |
+| **`MOUSE (HID)`** | Genuine hardware HID mouse or touchpad controller packet (`UsagePage 0x01, Usage 0x02`). | **Physical mouse or touchpad input** (e.g., optical sensor jitter on a glossy desk, failing microswitch, or noisy trackpad). Temporarily unplug an external mouse during a test run to isolate. |
 
-* **Strefa `DÓŁ EKRANU`:** Zdarzenia w dolnych 18% wysokości ekranu (okolice paska zadań) są dodatkowo zliczane i podświetlane, aby od razu wyłapać samoistne kliknięcia przy dolnej krawędzi matrycy.
+### 2. Resource Spikes Tab — Catching Idle Background Surges
 
-### 2. Zakładka „Nagłe Skoki: CPU / Dysk / Sieć”
-
-Program na bieżąco oblicza bazowe tło aktywności (EMA) każdego procesu i rejestruje nagłe wybicia powyżej progu:
-* **`CPU`** — proces nagle zwiększył zużycie procesora o co najmniej `6%` względem swojego tła (widoczna pełna ścieżka `.exe` oraz wartość skoku).
-* **`DYSK`** — proces nagle rozpoczął intensywny odczyt lub zapis (`>= 512 KB/s`, min. 2× powyżej tła).
-* **`SIEĆ`** — łączny ruch sieciowy skoczył (`>= 64 KB/s`), wraz z automatycznym przypisaniem do procesów utrzymujących aktywne połączenia zewnętrzne TCP/UDP (`IP:Port`).
+| Spike Type | Detection Threshold (vs Process EMA Baseline) | Captured Forensic Context |
+| :--- | :--- | :--- |
+| **`CPU`** | Sudden surge `>= +6.0%` CPU above the process's idle EMA baseline. | Process name, PID, exact `%` jump, system CPU %, active remote IPs (if any), and full `.exe` path. |
+| **`DISK`** | Read + write throughput `>= 512 KB/s` and `>= 2.0x` process baseline. | Read MB/s, Write MB/s, baseline comparison, PID, and full `.exe` path. |
+| **`NETWORK`** | Total network spike `>= 64 KB/s` (DL + UL) attributed to active TCP/UDP sockets. | Download/Upload rates, remote `IP:Port` endpoints, new connection count, PID, and `.exe` path. |
 
 ---
 
-## Kompilacja ze źródeł i autotest CLI
+## Quickstart & Download
 
-Wymagany kompilator Rust (`x86_64-pc-windows-msvc`), brak jakichkolwiek zależności z `crates.io` (`--offline`):
+1. Download **`idle-guardian.exe`** from **[GitHub Releases (`v0.2.0`)](https://github.com/iokime/idle-guardian/releases/latest)** (Windows 10 / 11 64-bit `x86_64`).
+2. Launch `idle-guardian.exe` (run **as Administrator** if you want full executable paths and process correlation for elevated services).
+3. Click **`Arm / Clear`** (`Uzbrój / Wyczyść`), step away without touching the mouse or screen, and let the system sit idle for several minutes.
+4. When you return, click **`Pause / Resume`** to freeze the log, inspect any highlighted row in the bottom Inspector pane, or click **`Save .txt Report`** to export a full bilingual-ready forensic report.
+5. Toggle **`Idle only (>= 15s)`** to filter out your own cursor movements from before you stepped away, or switch languages anytime using the top-right **`PL | EN`** toggle.
+
+---
+
+## CLI Flags & Offline Build
+
+### Diagnostic CLI Flags
+
+```powershell
+# Launch live GUI (default Polish or specify --lang en)
+.\idle-guardian.exe --lang en
+
+# Run a 2.5-second automated telemetry & hook verification self-test
+.\idle-guardian.exe --self-test self-test-report.txt | Out-Default
+
+# Launch GUI populated with deterministic sample scenarios (for evaluation / screenshots)
+.\idle-guardian.exe --preview --lang en --tab inputs --select-row 0
+```
+
+Supported flags:
+- `--self-test [output_file]` — Starts telemetry and mouse/RawInput subsystems briefly, verifies health, writes a diagnostic report, and exits with `SELF_TEST_RESULT: PASS`.
+- `--preview` — Launches the GUI in isolated demonstration mode without starting live hooks or background monitors.
+- `--lang pl|en` — Sets initial UI language (`pl` or `en`).
+- `--tab inputs|spikes|processes` — Selects the initial diagnostic tab.
+- `--select-row <index>` — Pre-selects a table row so the Inspector pane displays full details immediately.
+
+### Building from Source (Offline)
+
+Requires the Rust MSVC toolchain (`x86_64-pc-windows-msvc`). Because there are zero external crate dependencies, builds and tests run cleanly offline:
 
 ```powershell
 cargo test --offline
 cargo build --release --offline
 ```
 
-Szybki test diagnostyczny z wiersza poleceń PowerShell (sprawdza działanie wątków telemetrii oraz hooków przez 2,5 s i zapisuje raport do pliku; `| Out-Default` sprawia, że PowerShell czeka na zakończenie aplikacji okienkowej):
+Output binary: `target\release\idle-guardian.exe`.
 
-```powershell
-.\target\release\idle-guardian.exe --self-test raport-selftest.txt | Out-Default
-```
+---
+
+## Polish Overview / Wersja polska
+
+**Idle Strażnik (`idle-guardian.exe`)** to ultralekki, natywny program diagnostyczny dla systemu Windows (czysty Rust + Win32 FFI, **zero zewnętrznych zależności**, ~620 KB, 0% GPU, <0,05% CPU i 0 B/s zapisu na dysk w trakcie czuwania), który w czasie rzeczywistym wykrywa:
+
+1. **Źródło kliknięć i ruchów kursora w bezczynności** — jednoznacznie odróżnia uszkodzony ekran dotykowy (**`DOTYK (Ekran)` / Ghost Touch**, szczególnie w dolnych 18% ekranu przy pasku zadań `DÓŁ (NN%)`) od programowego wstrzyknięcia (**`PROGRAM (SendInput)`**) oraz fizycznej myszy/touchpada (**`MYSZ (Sprzęt HID)`**).
+2. **Nagłe skoki obciążenia CPU, dysku i sieci (`Nagłe Skoki: CPU / Dysk / Sieć`)** — wylicza bazową średnią kroczącą (EMA) procesów i rejestruje wybicia wraz z pełną ścieżką `.exe`, PID oraz zdalnymi adresami `IP:Port`.
+3. **Przełącznik `PL | EN` na żywo** — w prawym górnym rogu paska zakładek pozwala natychmiast przełączać cały interfejs, tabele, inspektora oraz eksportowany raport `.txt` pomiędzy językiem polskim i angielskim.
+
+> **Gwarancja prywatności:** Program **nie używa żadnych hooków klawiatury**, komunikatów klawiszy, odczytu stanu klawiszy ani urządzeń RawInput klawiatury — i w żaden sposób nie loguje wpisywanych znaków.
+
+### Podgląd interfejsu po polsku (`PL`)
+
+![Idle Strażnik — zakładka Kliknięcia i Mysz po polsku](docs/screenshots/inputs_pl.png)
+
+![Idle Strażnik — zakładka Nagłe Skoki CPU, Dysk i Sieć po polsku](docs/screenshots/spikes_pl.png)
+
+### Szybki start (PL)
+
+1. Pobierz plik **`idle-guardian.exe`** z sekcji **[Releases (v0.2.0)](https://github.com/iokime/idle-guardian/releases/latest)**.
+2. Uruchom program (najlepiej jako Administrator, aby widzieć pełne ścieżki procesów systemowych), kliknij **`Uzbrój / Wyczyść`** i odejdź od komputera.
+3. Po powrocie kliknij **`Pauza / Wznów`**, sprawdź podświetlone wiersze (oraz panel Inspektora na dole okna) lub wyeksportuj log przyciskiem **`Zapisz raport .txt`**.

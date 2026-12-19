@@ -416,6 +416,8 @@ struct PendingSpike {
     exe_path: String,
     value_summary: String,
     details: String,
+    value_summary_en: String,
+    details_en: String,
     magnitude: f64,
 }
 
@@ -495,22 +497,39 @@ impl SpikeDetector {
                     last_emit_ms: now_ms,
                     last_magnitude: p.cpu_pct as f64,
                 };
-                let details = if !p.remote_endpoints.is_empty() {
-                    format!(
-                        "Wzrost o +{:.1} pkt proc. (CPU systemu: {:.1}%) | Aktywne IP: {}",
-                        cpu_jump, total_cpu_pct, p.remote_endpoints
+                let (details, details_en) = if !p.remote_endpoints.is_empty() {
+                    (
+                        format!(
+                            "Wzrost o +{:.1} pkt proc. (CPU systemu: {:.1}%) | Aktywne IP: {}",
+                            cpu_jump, total_cpu_pct, p.remote_endpoints
+                        ),
+                        format!(
+                            "+{:.1} pp surge (System CPU: {:.1}%) | Active IP: {}",
+                            cpu_jump, total_cpu_pct, p.remote_endpoints
+                        ),
                     )
                 } else if disk_total > 0 {
-                    format!(
-                        "Wzrost o +{:.1} pkt proc. (CPU systemu: {:.1}%) | Dysk procesu: {}",
-                        cpu_jump,
-                        total_cpu_pct,
-                        format_bytes_per_sec(disk_total)
+                    let disk_str = format_bytes_per_sec(disk_total);
+                    (
+                        format!(
+                            "Wzrost o +{:.1} pkt proc. (CPU systemu: {:.1}%) | Dysk procesu: {}",
+                            cpu_jump, total_cpu_pct, disk_str
+                        ),
+                        format!(
+                            "+{:.1} pp surge (System CPU: {:.1}%) | Process disk: {}",
+                            cpu_jump, total_cpu_pct, disk_str
+                        ),
                     )
                 } else {
-                    format!(
-                        "Wzrost o +{:.1} pkt proc. (CPU systemu: {:.1}%)",
-                        cpu_jump, total_cpu_pct
+                    (
+                        format!(
+                            "Wzrost o +{:.1} pkt proc. (CPU systemu: {:.1}%)",
+                            cpu_jump, total_cpu_pct
+                        ),
+                        format!(
+                            "+{:.1} pp surge (System CPU: {:.1}%)",
+                            cpu_jump, total_cpu_pct
+                        ),
                     )
                 };
                 out.push(PendingSpike {
@@ -520,6 +539,11 @@ impl SpikeDetector {
                     exe_path: p.exe_path.clone(),
                     value_summary: format!("CPU: {:.1}% (skok z {:.1}%)", p.cpu_pct, base_cpu),
                     details,
+                    value_summary_en: format!(
+                        "CPU: {:.1}% (spike from {:.1}%)",
+                        p.cpu_pct, base_cpu
+                    ),
+                    details_en,
                     magnitude: p.cpu_pct as f64,
                 });
             }
@@ -534,20 +558,24 @@ impl SpikeDetector {
                     last_emit_ms: now_ms,
                     last_magnitude: disk_f,
                 };
+                let read_str = format_bytes_per_sec(p.disk_read_bps);
+                let write_str = format_bytes_per_sec(p.disk_write_bps);
+                let total_str = format_bytes_per_sec(disk_total);
+                let base_str = format_bytes_per_sec(base_disk.round() as u64);
                 out.push(PendingSpike {
                     kind: SpikeKind::Disk,
                     pid: p.pid,
                     process_name: p.name.clone(),
                     exe_path: p.exe_path.clone(),
-                    value_summary: format!(
-                        "Odczyt: {} | Zapis: {}",
-                        format_bytes_per_sec(p.disk_read_bps),
-                        format_bytes_per_sec(p.disk_write_bps)
-                    ),
+                    value_summary: format!("Odczyt: {} | Zapis: {}", read_str, write_str),
                     details: format!(
                         "Łącznie dysk: {} (tło przed skokiem: {})",
-                        format_bytes_per_sec(disk_total),
-                        format_bytes_per_sec(base_disk.round() as u64)
+                        total_str, base_str
+                    ),
+                    value_summary_en: format!("Read: {} | Write: {}", read_str, write_str),
+                    details_en: format!(
+                        "Total disk: {} (baseline before spike: {})",
+                        total_str, base_str
                     ),
                     magnitude: disk_f,
                 });
@@ -604,39 +632,57 @@ impl SpikeDetector {
                     format_bytes_per_sec(net_rx_bps),
                     format_bytes_per_sec(net_tx_bps)
                 );
+                let value_summary_en = value_summary.clone();
 
                 if let Some(top) = ranked.first() {
-                    let ip_part = if !top.remote_endpoints.is_empty() {
+                    let (ip_part, ip_part_en) = if !top.remote_endpoints.is_empty() {
                         if top.new_ext_conns > 0 {
-                            format!(
-                                "Zdalne IP: {} (nowe poł.: {}, aktywne: {})",
-                                top.remote_endpoints, top.new_ext_conns, top.net_conns
+                            (
+                                format!(
+                                    "Zdalne IP: {} (nowe poł.: {}, aktywne: {})",
+                                    top.remote_endpoints, top.new_ext_conns, top.net_conns
+                                ),
+                                format!(
+                                    "Remote IP: {} (new conns: {}, active: {})",
+                                    top.remote_endpoints, top.new_ext_conns, top.net_conns
+                                ),
                             )
                         } else {
-                            format!(
-                                "Zdalne IP: {} (aktywne poł.: {})",
-                                top.remote_endpoints, top.net_conns
+                            (
+                                format!(
+                                    "Zdalne IP: {} (aktywne poł.: {})",
+                                    top.remote_endpoints, top.net_conns
+                                ),
+                                format!(
+                                    "Remote IP: {} (active conns: {})",
+                                    top.remote_endpoints, top.net_conns
+                                ),
                             )
                         }
                     } else if top.other_bps > 0 {
-                        format!(
-                            "Transfer I/O (Other): {} (gniazda: {})",
-                            format_bytes_per_sec(top.other_bps),
-                            top.net_conns
+                        let other_str = format_bytes_per_sec(top.other_bps);
+                        (
+                            format!("Transfer I/O (Other): {} (gniazda: {})", other_str, top.net_conns),
+                            format!("I/O transfer (Other): {} (sockets: {})", other_str, top.net_conns),
                         )
                     } else {
-                        format!("Aktywne gniazda sieciowe: {}", top.net_conns)
+                        (
+                            format!("Aktywne gniazda sieciowe: {}", top.net_conns),
+                            format!("Active network sockets: {}", top.net_conns),
+                        )
                     };
 
-                    let mut details = format!(
-                        "{} | Tło sieci: {}",
-                        ip_part,
-                        format_bytes_per_sec(base_net.round() as u64)
-                    );
+                    let base_str = format_bytes_per_sec(base_net.round() as u64);
+                    let mut details = format!("{} | Tło sieci: {}", ip_part, base_str);
+                    let mut details_en = format!("{} | Network baseline: {}", ip_part_en, base_str);
                     if let Some(second) = ranked.get(1) {
                         if !second.remote_endpoints.is_empty() {
                             details.push_str(&format!(
                                 " | Także aktywne: {} ({})",
+                                second.name, second.remote_endpoints
+                            ));
+                            details_en.push_str(&format!(
+                                " | Also active: {} ({})",
                                 second.name, second.remote_endpoints
                             ));
                         }
@@ -649,9 +695,12 @@ impl SpikeDetector {
                         exe_path: top.exe_path.clone(),
                         value_summary,
                         details,
+                        value_summary_en,
+                        details_en,
                         magnitude: net_f,
                     });
                 } else {
+                    let base_str = format_bytes_per_sec(base_net.round() as u64);
                     out.push(PendingSpike {
                         kind: SpikeKind::Network,
                         pid: 4,
@@ -660,7 +709,12 @@ impl SpikeDetector {
                         value_summary,
                         details: format!(
                             "Skok z tła {} (brak widocznych zewnętrznych połączeń TCP/UDP)",
-                            format_bytes_per_sec(base_net.round() as u64)
+                            base_str
+                        ),
+                        value_summary_en,
+                        details_en: format!(
+                            "Spike from baseline {} (no visible external TCP/UDP connections)",
+                            base_str
                         ),
                         magnitude: net_f,
                     });
@@ -1533,6 +1587,8 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
                 exe_path: sp.exe_path,
                 value_summary: sp.value_summary,
                 details: sp.details,
+                value_summary_en: sp.value_summary_en,
+                details_en: sp.details_en,
                 magnitude: sp.magnitude,
             });
         }
@@ -1694,6 +1750,12 @@ mod tests {
             "unexpected summary: {}",
             s1[0].value_summary
         );
+        assert!(
+            s1[0].value_summary_en.contains("CPU: 14.5% (spike from 0.4%)"),
+            "unexpected EN summary: {}",
+            s1[0].value_summary_en
+        );
+        assert!(s1[0].details_en.contains("surge"));
 
         // Tick 3 (1s later, within 5s cooldown): 15.0% (< 1.5x of 14.5%) is suppressed
         let p2 = [make_proc(1234, "agent.exe", 15.0, 0, 0, 0, 0, 0, "")];
@@ -1752,12 +1814,15 @@ mod tests {
         assert_eq!(disk_sp.pid, 200);
         assert!(disk_sp.value_summary.contains("Odczyt:"));
         assert!(disk_sp.value_summary.contains("Zapis:"));
+        assert!(disk_sp.value_summary_en.contains("Read:"));
+        assert!(disk_sp.value_summary_en.contains("Write:"));
 
         let net_sp = spikes.iter().find(|s| s.kind == SpikeKind::Network).unwrap();
         assert_eq!(net_sp.pid, 300);
         assert_eq!(net_sp.process_name, "cloud_sync.exe");
         assert!(net_sp.value_summary.contains("DL:"));
         assert!(net_sp.details.contains("47.88.12.34:443"));
+        assert!(net_sp.details_en.contains("Remote IP: 47.88.12.34:443"));
     }
 
     #[test]

@@ -75,6 +75,65 @@ pub fn format_bytes_per_sec(bps: u64) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Pl,
+    En,
+}
+
+impl Default for Lang {
+    fn default() -> Self {
+        Lang::Pl
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewTab {
+    Inputs,
+    Spikes,
+    Processes,
+}
+
+impl Default for ViewTab {
+    fn default() -> Self {
+        ViewTab::Inputs
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GuiOptions {
+    pub initial_lang: Lang,
+    pub initial_tab: ViewTab,
+    pub initial_select_row: Option<usize>,
+    pub preview_mode: bool,
+}
+
+pub fn localize_sentinel(s: &str, lang: Lang) -> String {
+    match lang {
+        Lang::Pl => s.to_string(),
+        Lang::En => {
+            if s == "(brak procesu)" {
+                "(no process)".to_string()
+            } else if s == "(brak okna)" {
+                "(no window)".to_string()
+            } else if s == "(brak okna aktywnego)" {
+                "(no active window)".to_string()
+            } else if s == "(nieznany PID)" {
+                "(unknown PID)".to_string()
+            } else if s == "System / Stos sieciowy" {
+                "System / Network stack".to_string()
+            } else if s.contains("(proces systemowy/chroniony)") {
+                s.replace(
+                    "(proces systemowy/chroniony)",
+                    "(system/protected process)",
+                )
+            } else {
+                s.to_string()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SpikeKind {
     Cpu,
     Disk,
@@ -82,12 +141,19 @@ pub enum SpikeKind {
 }
 
 impl SpikeKind {
-    pub fn label_pl(self) -> &'static str {
-        match self {
-            SpikeKind::Cpu => "CPU",
-            SpikeKind::Disk => "DYSK",
-            SpikeKind::Network => "SIEĆ",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (SpikeKind::Cpu, Lang::Pl) => "CPU",
+            (SpikeKind::Disk, Lang::Pl) => "DYSK",
+            (SpikeKind::Network, Lang::Pl) => "SIEĆ",
+            (SpikeKind::Cpu, Lang::En) => "CPU",
+            (SpikeKind::Disk, Lang::En) => "DISK",
+            (SpikeKind::Network, Lang::En) => "NETWORK",
         }
+    }
+
+    pub fn label_pl(self) -> &'static str {
+        self.label(Lang::Pl)
     }
 }
 
@@ -102,7 +168,35 @@ pub struct SpikeEvent {
     pub exe_path: String,
     pub value_summary: String,
     pub details: String,
+    pub value_summary_en: String,
+    pub details_en: String,
     pub magnitude: f64,
+}
+
+impl SpikeEvent {
+    pub fn value_summary_for(&self, lang: Lang) -> &str {
+        if lang == Lang::En && !self.value_summary_en.is_empty() {
+            &self.value_summary_en
+        } else {
+            &self.value_summary
+        }
+    }
+
+    pub fn details_for(&self, lang: Lang) -> &str {
+        if lang == Lang::En && !self.details_en.is_empty() {
+            &self.details_en
+        } else {
+            &self.details
+        }
+    }
+
+    pub fn process_name_for(&self, lang: Lang) -> &str {
+        if lang == Lang::En && self.process_name == "System / Stos sieciowy" {
+            "System / Network stack"
+        } else {
+            &self.process_name
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -150,16 +244,27 @@ pub enum InputEventKind {
 }
 
 impl InputEventKind {
-    pub fn label_pl(self) -> &'static str {
-        match self {
-            InputEventKind::LeftDown => "Klik LPM",
-            InputEventKind::LeftUp => "Puszczenie LPM",
-            InputEventKind::RightDown => "Klik PPM",
-            InputEventKind::RightUp => "Puszczenie PPM",
-            InputEventKind::MiddleDown => "Klik ŚPM",
-            InputEventKind::MouseMove => "Ruch myszy",
-            InputEventKind::CursorJump => "Skok kursora!",
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (InputEventKind::LeftDown, Lang::Pl) => "Klik LPM",
+            (InputEventKind::LeftUp, Lang::Pl) => "Puszczenie LPM",
+            (InputEventKind::RightDown, Lang::Pl) => "Klik PPM",
+            (InputEventKind::RightUp, Lang::Pl) => "Puszczenie PPM",
+            (InputEventKind::MiddleDown, Lang::Pl) => "Klik ŚPM",
+            (InputEventKind::MouseMove, Lang::Pl) => "Ruch myszy",
+            (InputEventKind::CursorJump, Lang::Pl) => "Skok kursora!",
+            (InputEventKind::LeftDown, Lang::En) => "Left Click",
+            (InputEventKind::LeftUp, Lang::En) => "Left Up",
+            (InputEventKind::RightDown, Lang::En) => "Right Click",
+            (InputEventKind::RightUp, Lang::En) => "Right Up",
+            (InputEventKind::MiddleDown, Lang::En) => "Middle Click",
+            (InputEventKind::MouseMove, Lang::En) => "Mouse Move",
+            (InputEventKind::CursorJump, Lang::En) => "Cursor Jump!",
         }
+    }
+
+    pub fn label_pl(self) -> &'static str {
+        self.label(Lang::Pl)
     }
 
     pub fn is_click(self) -> bool {
@@ -192,22 +297,34 @@ pub enum InputOrigin {
 }
 
 impl InputOrigin {
-    pub fn short_label_pl(&self) -> &'static str {
-        match self {
-            InputOrigin::TouchScreen { .. } => "DOTYK (Ekran)",
-            InputOrigin::Pen { .. } => "PIÓRO (Digitizer)",
-            InputOrigin::SoftwareInjected { .. } => "PROGRAM (SendInput)",
-            InputOrigin::PhysicalMouse { .. } => "MYSZ (Sprzęt HID)",
-            InputOrigin::Unknown { .. } => "NIEZNANE",
+    pub fn short_label(&self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (InputOrigin::TouchScreen { .. }, Lang::Pl) => "DOTYK (Ekran)",
+            (InputOrigin::Pen { .. }, Lang::Pl) => "PIÓRO (Digitizer)",
+            (InputOrigin::SoftwareInjected { .. }, Lang::Pl) => "PROGRAM (SendInput)",
+            (InputOrigin::PhysicalMouse { .. }, Lang::Pl) => "MYSZ (Sprzęt HID)",
+            (InputOrigin::Unknown { .. }, Lang::Pl) => "NIEZNANE",
+            (InputOrigin::TouchScreen { .. }, Lang::En) => "TOUCH (Screen)",
+            (InputOrigin::Pen { .. }, Lang::En) => "PEN (Digitizer)",
+            (InputOrigin::SoftwareInjected { .. }, Lang::En) => "PROGRAM (SendInput)",
+            (InputOrigin::PhysicalMouse { .. }, Lang::En) => "MOUSE (HID)",
+            (InputOrigin::Unknown { .. }, Lang::En) => "UNKNOWN",
         }
     }
 
-    pub fn detail_pl(&self) -> String {
-        match self {
-            InputOrigin::TouchScreen {
-                contact_id,
-                device_name,
-            } => {
+    pub fn short_label_pl(&self) -> &'static str {
+        self.short_label(Lang::Pl)
+    }
+
+    pub fn detail(&self, lang: Lang) -> String {
+        match (self, lang) {
+            (
+                InputOrigin::TouchScreen {
+                    contact_id,
+                    device_name,
+                },
+                Lang::Pl,
+            ) => {
                 if device_name.is_empty() {
                     format!("Digitizer dotykowy (kontakt #{})", contact_id)
                 } else {
@@ -217,17 +334,43 @@ impl InputOrigin {
                     )
                 }
             }
-            InputOrigin::Pen { device_name } => {
+            (
+                InputOrigin::TouchScreen {
+                    contact_id,
+                    device_name,
+                },
+                Lang::En,
+            ) => {
+                if device_name.is_empty() {
+                    format!("Touch digitizer (contact #{})", contact_id)
+                } else {
+                    format!(
+                        "Touch digitizer (contact #{}, HID: {})",
+                        contact_id, device_name
+                    )
+                }
+            }
+            (InputOrigin::Pen { device_name }, Lang::Pl) => {
                 if device_name.is_empty() {
                     "Digitizer pióra / rysik".to_string()
                 } else {
                     format!("Digitizer pióra (HID: {})", device_name)
                 }
             }
-            InputOrigin::SoftwareInjected {
-                lower_il,
-                suspect_processes,
-            } => {
+            (InputOrigin::Pen { device_name }, Lang::En) => {
+                if device_name.is_empty() {
+                    "Pen / stylus digitizer".to_string()
+                } else {
+                    format!("Pen digitizer (HID: {})", device_name)
+                }
+            }
+            (
+                InputOrigin::SoftwareInjected {
+                    lower_il,
+                    suspect_processes,
+                },
+                Lang::Pl,
+            ) => {
                 let il_info = if *lower_il {
                     "wstrzyknięcie z niższego IL"
                 } else {
@@ -239,17 +382,51 @@ impl InputOrigin {
                     format!("{} | Aktywne CPU: {}", il_info, suspect_processes)
                 }
             }
-            InputOrigin::PhysicalMouse { device_name } => {
+            (
+                InputOrigin::SoftwareInjected {
+                    lower_il,
+                    suspect_processes,
+                },
+                Lang::En,
+            ) => {
+                let il_info = if *lower_il {
+                    "lower-IL injection"
+                } else {
+                    "SendInput/mouse_event injection"
+                };
+                if suspect_processes.is_empty()
+                    || suspect_processes == "brak widocznego procesu user-mode"
+                {
+                    format!("{} | no visible user-mode process", il_info)
+                } else {
+                    format!("{} | Active CPU: {}", il_info, suspect_processes)
+                }
+            }
+            (InputOrigin::PhysicalMouse { device_name }, Lang::Pl) => {
                 if device_name.is_empty() {
                     "Fizyczna mysz / touchpad HID".to_string()
                 } else {
                     format!("Urządzenie HID: {}", device_name)
                 }
             }
-            InputOrigin::Unknown { raw_extra } => {
+            (InputOrigin::PhysicalMouse { device_name }, Lang::En) => {
+                if device_name.is_empty() || device_name == "HID Mysz" {
+                    "Physical HID mouse / touchpad".to_string()
+                } else {
+                    format!("HID device: {}", device_name)
+                }
+            }
+            (InputOrigin::Unknown { raw_extra }, Lang::Pl) => {
                 format!("Nieznane źródło (dwExtraInfo=0x{:X})", raw_extra)
             }
+            (InputOrigin::Unknown { raw_extra }, Lang::En) => {
+                format!("Unknown source (dwExtraInfo=0x{:X})", raw_extra)
+            }
         }
+    }
+
+    pub fn detail_pl(&self) -> String {
+        self.detail(Lang::Pl)
     }
 }
 
@@ -267,6 +444,70 @@ pub struct MouseInputEvent {
     pub target_process: String,
     pub target_window: String,
     pub foreground_process: String,
+}
+
+fn parse_zone_pct(s: &str) -> Option<i32> {
+    let open = s.find('(')?;
+    let after_open = &s[open + 1..];
+    let pct = after_open.find('%')?;
+    after_open[..pct].trim().parse::<i32>().ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoneKind {
+    Bottom,
+    Top,
+    Center,
+}
+
+impl MouseInputEvent {
+    fn zone_kind(&self) -> ZoneKind {
+        if self.is_bottom_zone
+            || self.screen_zone.starts_with("DÓŁ")
+            || self.screen_zone.starts_with("BOTTOM")
+        {
+            ZoneKind::Bottom
+        } else if self.screen_zone.starts_with("Góra")
+            || self.screen_zone.starts_with("GÓRA")
+            || self.screen_zone.starts_with("TOP")
+        {
+            ZoneKind::Top
+        } else {
+            ZoneKind::Center
+        }
+    }
+
+    pub fn screen_zone_for(&self, lang: Lang) -> String {
+        match lang {
+            Lang::Pl => self.screen_zone.clone(),
+            Lang::En => {
+                let prefix = match self.zone_kind() {
+                    ZoneKind::Bottom => "BOTTOM",
+                    ZoneKind::Top => "TOP",
+                    ZoneKind::Center => "CENTER",
+                };
+                match parse_zone_pct(&self.screen_zone) {
+                    Some(pct) => format!("{} ({}%)", prefix, pct),
+                    None => prefix.to_string(),
+                }
+            }
+        }
+    }
+
+    pub fn screen_zone_short(&self, lang: Lang) -> String {
+        let prefix = match (self.zone_kind(), lang) {
+            (ZoneKind::Bottom, Lang::Pl) => "DÓŁ",
+            (ZoneKind::Top, Lang::Pl) => "GÓRA",
+            (ZoneKind::Center, Lang::Pl) => "ŚRODEK",
+            (ZoneKind::Bottom, Lang::En) => "BOTTOM",
+            (ZoneKind::Top, Lang::En) => "TOP",
+            (ZoneKind::Center, Lang::En) => "CENTER",
+        };
+        match parse_zone_pct(&self.screen_zone) {
+            Some(pct) => format!("{} ({}%)", prefix, pct),
+            None => prefix.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -344,6 +585,7 @@ impl AppState {
 
 pub struct SharedContext {
     pub state: Mutex<AppState>,
+    pub launch_options: Mutex<GuiOptions>,
     pub paused: AtomicBool,
     pub shutdown: AtomicBool,
     pub last_input_tick_ms: AtomicU64,
@@ -356,12 +598,25 @@ impl SharedContext {
         let now = get_tick_ms();
         Arc::new(Self {
             state: Mutex::new(AppState::default()),
+            launch_options: Mutex::new(GuiOptions::default()),
             paused: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             last_input_tick_ms: AtomicU64::new(now),
             armed_since_tick_ms: AtomicU64::new(now),
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub fn set_launch_options(&self, opts: GuiOptions) {
+        let mut guard = self.launch_options.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = opts;
+    }
+
+    pub fn launch_options(&self) -> GuiOptions {
+        self.launch_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn next_event_id(&self) -> u64 {
@@ -389,6 +644,10 @@ impl SharedContext {
     }
 
     pub fn export_report_pl(&self) -> String {
+        self.export_report(Lang::Pl)
+    }
+
+    pub fn export_report(&self, lang: Lang) -> String {
         let now_ms = get_tick_ms();
         let armed_ms = self.armed_since_tick_ms.load(Ordering::Relaxed);
         let session_secs = now_ms.saturating_sub(armed_ms) / 1000;
@@ -428,209 +687,419 @@ impl SharedContext {
         }
 
         let mut out = String::with_capacity(16 * 1024);
-        let _ = writeln!(out, "======================================================================");
-        let _ = writeln!(out, "  RAPORT DIAGNOSTYCZNY — IDLE STRAŻNIK (idle-guardian.exe)");
-        let _ = writeln!(out, "======================================================================");
-        let _ = writeln!(out, "Data wygenerowania : {}", local_datetime_full());
-        let _ = writeln!(
-            out,
-            "Czas sesji od uzbr.: {}m {:02}s (aktualny czas bezczynności: {}m {:02}s)",
-            session_secs / 60,
-            session_secs % 60,
-            idle_now / 60,
-            idle_now % 60
-        );
-        let _ = writeln!(
-            out,
-            "Status monitorów   : SysMon={}, InputMon={}, Stan={}",
-            if st.sysmon_alive { "AKTYWNY" } else { "NIEAKTYWNY" },
-            if st.inputmon_alive { "AKTYWNY" } else { "NIEAKTYWNY" },
-            if is_paused { "WSTRZYMANO (PAUZA)" } else { "MONITOROWANIE" }
-        );
-        let _ = writeln!(
-            out,
-            "Prywatność         : BRAK monitorowania klawiatury (wyłącznie mysz/dotyk i telemetria CPU/Dysk/Sieć)"
-        );
-        let _ = writeln!(out);
-
-        let _ = writeln!(out, "--- 1. WERDYKT DIAGNOSTYCZNY (DOTYK vs PROGRAM vs MYSZ) --------------");
-        let _ = writeln!(
-            out,
-            "  Kliknięcia z ekranu dotykowego / rysika : {} (w tym zdarzenia po >={}s idle: {}, dół ekranu: {})",
-            st.touch_clicks_count, idle_thresh, idle_touch_events, idle_touch_bottom
-        );
-        let _ = writeln!(
-            out,
-            "  Kliknięcia wstrzyknięte programowo      : {} (w tym zdarzenia po >={}s idle: {}, dół ekranu: {})",
-            st.injected_clicks_count, idle_thresh, idle_injected_events, idle_injected_bottom
-        );
-        let _ = writeln!(
-            out,
-            "  Kliknięcia z fizycznej myszy HID        : {} (zdarzenia po >={}s idle: {})",
-            st.hardware_mouse_clicks_count, idle_thresh, idle_hw_mouse_events
-        );
-        let _ = writeln!(
-            out,
-            "  Wszystkie zdarzenia na dole ekranu      : {}",
-            st.bottom_screen_events_count
-        );
-        let _ = writeln!(out);
-
-        if st.touch_clicks_count > 0 || idle_touch_events > 0 {
-            let _ = writeln!(
-                out,
-                "  [!] WNIOSEK — EKRAN DOTYKOWY (GHOST TOUCH):"
-            );
-            let _ = writeln!(
-                out,
-                "      Wykryto sygnały opatrzone sprzętową sygnaturą digitizera dotykowego Windows."
-            );
-            if idle_touch_bottom > 0 || st.bottom_screen_events_count > 0 {
+        match lang {
+            Lang::Pl => {
+                let _ = writeln!(out, "======================================================================");
+                let _ = writeln!(out, "  RAPORT DIAGNOSTYCZNY — IDLE STRAŻNIK (idle-guardian.exe)");
+                let _ = writeln!(out, "======================================================================");
+                let _ = writeln!(out, "Data wygenerowania : {}", local_datetime_full());
                 let _ = writeln!(
                     out,
-                    "      Zdarzenia występują w dolnej strefie ekranu — bardzo typowy objaw uszkodzonego"
+                    "Czas sesji od uzbr.: {}m {:02}s (aktualny czas bezczynności: {}m {:02}s)",
+                    session_secs / 60,
+                    session_secs % 60,
+                    idle_now / 60,
+                    idle_now % 60
                 );
                 let _ = writeln!(
                     out,
-                    "      lub zakłócanego elektrycznie digitizera dotykowego (zwłaszcza przy dolnej ramce)."
+                    "Status monitorów   : SysMon={}, InputMon={}, Stan={}",
+                    if st.sysmon_alive { "AKTYWNY" } else { "NIEAKTYWNY" },
+                    if st.inputmon_alive { "AKTYWNY" } else { "NIEAKTYWNY" },
+                    if is_paused { "WSTRZYMANO (PAUZA)" } else { "MONITOROWANIE" }
                 );
-            }
-            let _ = writeln!(
-                out,
-                "      Zalecenie: W Menedżerze urządzeń -> 'Urządzenia interfejsu HID' wyłącz pozycję"
-            );
-            let _ = writeln!(
-                out,
-                "      'Ekran dotykowy zgodny z HID' (HID-compliant touch screen) i sprawdź czy problem ustąpi."
-            );
-        }
-
-        if st.injected_clicks_count > 0 || idle_injected_events > 0 {
-            let _ = writeln!(
-                out,
-                "  [!] WNIOSEK — PROGRAMOWE WSTRZYKNIĘCIE (SendInput / mouse_event):"
-            );
-            let _ = writeln!(
-                out,
-                "      Wykryto sztuczne kliknięcia lub ruchy kursora wygenerowane przez oprogramowanie"
-            );
-            let _ = writeln!(
-                out,
-                "      (flaga systemowa LLMHF_INJECTED). Sprawdź kolumnę 'Aktywne CPU' przy zdarzeniach poniżej."
-            );
-        }
-
-        if st.touch_clicks_count == 0
-            && idle_touch_events == 0
-            && st.injected_clicks_count == 0
-            && idle_injected_events == 0
-        {
-            let _ = writeln!(
-                out,
-                "  [i] WNIOSEK: Dotychczas nie zarejestrowano ani kliknięć z ekranu dotykowego,"
-            );
-            let _ = writeln!(
-                out,
-                "      ani programowych wstrzyknięć SendInput. Kliknij 'Uzbrój / Wyczyść' i pozostaw"
-            );
-            let _ = writeln!(
-                out,
-                "      komputer bez dotykania myszy na kilka minut, aż wystąpi anomalia."
-            );
-        }
-        let _ = writeln!(out);
-
-        let _ = writeln!(out, "--- 2. BIEŻĄCE ZUŻYCIE ZASOBÓW SYSTEMOWYCH ---------------------------");
-        let _ = writeln!(
-            out,
-            "  CPU ogółem : {:.1}% | Dysk R: {} / W: {} | Sieć DL: {} / UL: {}",
-            st.summary.total_cpu_pct,
-            format_bytes_per_sec(st.summary.total_disk_read_bps),
-            format_bytes_per_sec(st.summary.total_disk_write_bps),
-            format_bytes_per_sec(st.summary.total_net_rx_bps),
-            format_bytes_per_sec(st.summary.total_net_tx_bps)
-        );
-        let _ = writeln!(out);
-
-        let _ = writeln!(
-            out,
-            "--- 3. ZDARZENIA MYSZY I DOTYKU (najnowsze {} z {}) -----------------",
-            st.inputs.len().min(200),
-            st.inputs.len()
-        );
-        if st.inputs.is_empty() {
-            let _ = writeln!(out, "  (brak zarejestrowanych zdarzeń)");
-        } else {
-            for ev in st.inputs.iter().take(200) {
                 let _ = writeln!(
                     out,
-                    "  [{}] #{} | idle={}s | {} | {} | ({}, {}) [{}] | cel: {} ({}) | tło/fg: {} | {}",
-                    ev.timestamp_str,
-                    ev.id,
-                    ev.idle_secs_before,
-                    ev.kind.label_pl(),
-                    ev.origin.short_label_pl(),
-                    ev.x,
-                    ev.y,
-                    ev.screen_zone,
-                    ev.target_process,
-                    ev.target_window,
-                    ev.foreground_process,
-                    ev.origin.detail_pl()
+                    "Prywatność         : BRAK monitorowania klawiatury (wyłącznie mysz/dotyk i telemetria CPU/Dysk/Sieć)"
                 );
-            }
-        }
-        let _ = writeln!(out);
+                let _ = writeln!(out);
 
-        let _ = writeln!(
-            out,
-            "--- 4. NAGŁE SKOKI ZASOBÓW: CPU / DYSK / SIEĆ (najnowsze {} z {}) ---",
-            st.spikes.len().min(200),
-            st.spikes.len()
-        );
-        if st.spikes.is_empty() {
-            let _ = writeln!(out, "  (brak zarejestrowanych skoków)");
-        } else {
-            for sp in st.spikes.iter().take(200) {
+                let _ = writeln!(out, "--- 1. WERDYKT DIAGNOSTYCZNY (DOTYK vs PROGRAM vs MYSZ) --------------");
                 let _ = writeln!(
                     out,
-                    "  [{}] #{} | idle={}s | [{}] {} (PID {}) | {} | {} | ścieżka: {}",
-                    sp.timestamp_str,
-                    sp.id,
-                    sp.idle_secs,
-                    sp.kind.label_pl(),
-                    sp.process_name,
-                    sp.pid,
-                    sp.value_summary,
-                    sp.details,
-                    sp.exe_path
+                    "  Kliknięcia z ekranu dotykowego / rysika : {} (w tym zdarzenia po >={}s idle: {}, dół ekranu: {})",
+                    st.touch_clicks_count, idle_thresh, idle_touch_events, idle_touch_bottom
                 );
-            }
-        }
-        let _ = writeln!(out);
+                let _ = writeln!(
+                    out,
+                    "  Kliknięcia wstrzyknięte programowo      : {} (w tym zdarzenia po >={}s idle: {}, dół ekranu: {})",
+                    st.injected_clicks_count, idle_thresh, idle_injected_events, idle_injected_bottom
+                );
+                let _ = writeln!(
+                    out,
+                    "  Kliknięcia z fizycznej myszy HID        : {} (zdarzenia po >={}s idle: {})",
+                    st.hardware_mouse_clicks_count, idle_thresh, idle_hw_mouse_events
+                );
+                let _ = writeln!(
+                    out,
+                    "  Wszystkie zdarzenia na dole ekranu      : {}",
+                    st.bottom_screen_events_count
+                );
+                let _ = writeln!(out);
 
-        let _ = writeln!(
-            out,
-            "--- 5. MIGAWKA AKTYWNYCH PROCESÓW (top {}) ---------------------------",
-            st.top_processes.len().min(25)
-        );
-        for p in st.top_processes.iter().take(25) {
-            let _ = writeln!(
-                out,
-                "  PID {:>6} | {:<26} | CPU {:>5.1}% | R {:>10} | W {:>10} | Sieć: {} poł. ({}) | {}",
-                p.pid,
-                p.name,
-                p.cpu_pct,
-                format_bytes_per_sec(p.disk_read_bps),
-                format_bytes_per_sec(p.disk_write_bps),
-                p.net_conns,
-                if p.remote_endpoints.is_empty() {
-                    "-"
+                if st.touch_clicks_count > 0 || idle_touch_events > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  [!] WNIOSEK — EKRAN DOTYKOWY (GHOST TOUCH):"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      Wykryto sygnały opatrzone sprzętową sygnaturą digitizera dotykowego Windows."
+                    );
+                    if idle_touch_bottom > 0 || st.bottom_screen_events_count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "      Zdarzenia występują w dolnej strefie ekranu — bardzo typowy objaw uszkodzonego"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "      lub zakłócanego elektrycznie digitizera dotykowego (zwłaszcza przy dolnej ramce)."
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "      Zalecenie: W Menedżerze urządzeń -> 'Urządzenia interfejsu HID' wyłącz pozycję"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      'Ekran dotykowy zgodny z HID' (HID-compliant touch screen) i sprawdź czy problem ustąpi."
+                    );
+                }
+
+                if st.injected_clicks_count > 0 || idle_injected_events > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  [!] WNIOSEK — PROGRAMOWE WSTRZYKNIĘCIE (SendInput / mouse_event):"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      Wykryto sztuczne kliknięcia lub ruchy kursora wygenerowane przez oprogramowanie"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      (flaga systemowa LLMHF_INJECTED). Sprawdź kolumnę 'Aktywne CPU' przy zdarzeniach poniżej."
+                    );
+                }
+
+                if st.touch_clicks_count == 0
+                    && idle_touch_events == 0
+                    && st.injected_clicks_count == 0
+                    && idle_injected_events == 0
+                {
+                    let _ = writeln!(
+                        out,
+                        "  [i] WNIOSEK: Dotychczas nie zarejestrowano ani kliknięć z ekranu dotykowego,"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      ani programowych wstrzyknięć SendInput. Kliknij 'Uzbrój / Wyczyść' i pozostaw"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      komputer bez dotykania myszy na kilka minut, aż wystąpi anomalia."
+                    );
+                }
+                let _ = writeln!(out);
+
+                let _ = writeln!(out, "--- 2. BIEŻĄCE ZUŻYCIE ZASOBÓW SYSTEMOWYCH ---------------------------");
+                let _ = writeln!(
+                    out,
+                    "  CPU ogółem : {:.1}% | Dysk R: {} / W: {} | Sieć DL: {} / UL: {}",
+                    st.summary.total_cpu_pct,
+                    format_bytes_per_sec(st.summary.total_disk_read_bps),
+                    format_bytes_per_sec(st.summary.total_disk_write_bps),
+                    format_bytes_per_sec(st.summary.total_net_rx_bps),
+                    format_bytes_per_sec(st.summary.total_net_tx_bps)
+                );
+                let _ = writeln!(out);
+
+                let _ = writeln!(
+                    out,
+                    "--- 3. ZDARZENIA MYSZY I DOTYKU (najnowsze {} z {}) -----------------",
+                    st.inputs.len().min(200),
+                    st.inputs.len()
+                );
+                if st.inputs.is_empty() {
+                    let _ = writeln!(out, "  (brak zarejestrowanych zdarzeń)");
                 } else {
-                    &p.remote_endpoints
-                },
-                p.exe_path
-            );
+                    for ev in st.inputs.iter().take(200) {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] #{} | idle={}s | {} | {} | ({}, {}) [{}] | cel: {} ({}) | tło/fg: {} | {}",
+                            ev.timestamp_str,
+                            ev.id,
+                            ev.idle_secs_before,
+                            ev.kind.label(Lang::Pl),
+                            ev.origin.short_label(Lang::Pl),
+                            ev.x,
+                            ev.y,
+                            ev.screen_zone_for(Lang::Pl),
+                            ev.target_process,
+                            ev.target_window,
+                            ev.foreground_process,
+                            ev.origin.detail(Lang::Pl)
+                        );
+                    }
+                }
+                let _ = writeln!(out);
+
+                let _ = writeln!(
+                    out,
+                    "--- 4. NAGŁE SKOKI ZASOBÓW: CPU / DYSK / SIEĆ (najnowsze {} z {}) ---",
+                    st.spikes.len().min(200),
+                    st.spikes.len()
+                );
+                if st.spikes.is_empty() {
+                    let _ = writeln!(out, "  (brak zarejestrowanych skoków)");
+                } else {
+                    for sp in st.spikes.iter().take(200) {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] #{} | idle={}s | [{}] {} (PID {}) | {} | {} | ścieżka: {}",
+                            sp.timestamp_str,
+                            sp.id,
+                            sp.idle_secs,
+                            sp.kind.label(Lang::Pl),
+                            sp.process_name_for(Lang::Pl),
+                            sp.pid,
+                            sp.value_summary_for(Lang::Pl),
+                            sp.details_for(Lang::Pl),
+                            sp.exe_path
+                        );
+                    }
+                }
+                let _ = writeln!(out);
+
+                let _ = writeln!(
+                    out,
+                    "--- 5. MIGAWKA AKTYWNYCH PROCESÓW (top {}) ---------------------------",
+                    st.top_processes.len().min(25)
+                );
+                for p in st.top_processes.iter().take(25) {
+                    let _ = writeln!(
+                        out,
+                        "  PID {:>6} | {:<26} | CPU {:>5.1}% | R {:>10} | W {:>10} | Sieć: {} poł. ({}) | {}",
+                        p.pid,
+                        p.name,
+                        p.cpu_pct,
+                        format_bytes_per_sec(p.disk_read_bps),
+                        format_bytes_per_sec(p.disk_write_bps),
+                        p.net_conns,
+                        if p.remote_endpoints.is_empty() {
+                            "-"
+                        } else {
+                            &p.remote_endpoints
+                        },
+                        p.exe_path
+                    );
+                }
+            }
+            Lang::En => {
+                let _ = writeln!(out, "======================================================================");
+                let _ = writeln!(out, "  DIAGNOSTIC REPORT — IDLE GUARDIAN (idle-guardian.exe)");
+                let _ = writeln!(out, "======================================================================");
+                let _ = writeln!(out, "Generated at       : {}", local_datetime_full());
+                let _ = writeln!(
+                    out,
+                    "Armed session time : {}m {:02}s (current idle time: {}m {:02}s)",
+                    session_secs / 60,
+                    session_secs % 60,
+                    idle_now / 60,
+                    idle_now % 60
+                );
+                let _ = writeln!(
+                    out,
+                    "Monitor status     : SysMon={}, InputMon={}, State={}",
+                    if st.sysmon_alive { "ACTIVE" } else { "INACTIVE" },
+                    if st.inputmon_alive { "ACTIVE" } else { "INACTIVE" },
+                    if is_paused { "PAUSED" } else { "MONITORING" }
+                );
+                let _ = writeln!(
+                    out,
+                    "Privacy            : NO keyboard monitoring (mouse/touch & CPU/Disk/Network telemetry only)"
+                );
+                let _ = writeln!(out);
+
+                let _ = writeln!(out, "--- 1. DIAGNOSTIC VERDICT (TOUCH vs PROGRAM vs MOUSE) ----------------");
+                let _ = writeln!(
+                    out,
+                    "  Touch screen / stylus clicks     : {} (after >={}s idle: {}, bottom screen: {})",
+                    st.touch_clicks_count, idle_thresh, idle_touch_events, idle_touch_bottom
+                );
+                let _ = writeln!(
+                    out,
+                    "  Software-injected clicks         : {} (after >={}s idle: {}, bottom screen: {})",
+                    st.injected_clicks_count, idle_thresh, idle_injected_events, idle_injected_bottom
+                );
+                let _ = writeln!(
+                    out,
+                    "  Physical HID mouse clicks        : {} (after >={}s idle: {})",
+                    st.hardware_mouse_clicks_count, idle_thresh, idle_hw_mouse_events
+                );
+                let _ = writeln!(
+                    out,
+                    "  Total bottom-screen events       : {}",
+                    st.bottom_screen_events_count
+                );
+                let _ = writeln!(out);
+
+                if st.touch_clicks_count > 0 || idle_touch_events > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  [!] FINDING — TOUCH SCREEN (GHOST TOUCH):"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      Detected input events tagged with Windows touch digitizer hardware signature."
+                    );
+                    if idle_touch_bottom > 0 || st.bottom_screen_events_count > 0 {
+                        let _ = writeln!(
+                            out,
+                            "      Events occur in the bottom screen zone — a classic symptom of a failing"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "      or electrically noisy touch digitizer (especially near the bottom bezel)."
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "      Recommendation: In Device Manager -> 'Human Interface Devices', disable"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      'HID-compliant touch screen' and verify whether the issue stops."
+                    );
+                }
+
+                if st.injected_clicks_count > 0 || idle_injected_events > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  [!] FINDING — SOFTWARE INJECTION (SendInput / mouse_event):"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      Detected synthetic clicks or cursor movements generated by software"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      (Windows LLMHF_INJECTED flag). Inspect 'Active CPU' in the events below."
+                    );
+                }
+
+                if st.touch_clicks_count == 0
+                    && idle_touch_events == 0
+                    && st.injected_clicks_count == 0
+                    && idle_injected_events == 0
+                {
+                    let _ = writeln!(
+                        out,
+                        "  [i] FINDING: No touch screen clicks or programmatic SendInput injections"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      have been recorded yet. Click 'Arm / Clear' and leave the PC untouched"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "      for a few minutes until an anomaly occurs."
+                    );
+                }
+                let _ = writeln!(out);
+
+                let _ = writeln!(out, "--- 2. CURRENT SYSTEM RESOURCE USAGE ---------------------------------");
+                let _ = writeln!(
+                    out,
+                    "  Total CPU : {:.1}% | Disk R: {} / W: {} | Network DL: {} / UL: {}",
+                    st.summary.total_cpu_pct,
+                    format_bytes_per_sec(st.summary.total_disk_read_bps),
+                    format_bytes_per_sec(st.summary.total_disk_write_bps),
+                    format_bytes_per_sec(st.summary.total_net_rx_bps),
+                    format_bytes_per_sec(st.summary.total_net_tx_bps)
+                );
+                let _ = writeln!(out);
+
+                let _ = writeln!(
+                    out,
+                    "--- 3. MOUSE & TOUCH EVENTS (latest {} of {}) ------------------------",
+                    st.inputs.len().min(200),
+                    st.inputs.len()
+                );
+                if st.inputs.is_empty() {
+                    let _ = writeln!(out, "  (no events recorded)");
+                } else {
+                    for ev in st.inputs.iter().take(200) {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] #{} | idle={}s | {} | {} | ({}, {}) [{}] | target: {} ({}) | fg: {} | {}",
+                            ev.timestamp_str,
+                            ev.id,
+                            ev.idle_secs_before,
+                            ev.kind.label(Lang::En),
+                            ev.origin.short_label(Lang::En),
+                            ev.x,
+                            ev.y,
+                            ev.screen_zone_for(Lang::En),
+                            localize_sentinel(&ev.target_process, Lang::En),
+                            localize_sentinel(&ev.target_window, Lang::En),
+                            localize_sentinel(&ev.foreground_process, Lang::En),
+                            ev.origin.detail(Lang::En)
+                        );
+                    }
+                }
+                let _ = writeln!(out);
+
+                let _ = writeln!(
+                    out,
+                    "--- 4. RESOURCE SPIKES: CPU / DISK / NETWORK (latest {} of {}) -------",
+                    st.spikes.len().min(200),
+                    st.spikes.len()
+                );
+                if st.spikes.is_empty() {
+                    let _ = writeln!(out, "  (no spikes recorded)");
+                } else {
+                    for sp in st.spikes.iter().take(200) {
+                        let _ = writeln!(
+                            out,
+                            "  [{}] #{} | idle={}s | [{}] {} (PID {}) | {} | {} | path: {}",
+                            sp.timestamp_str,
+                            sp.id,
+                            sp.idle_secs,
+                            sp.kind.label(Lang::En),
+                            sp.process_name_for(Lang::En),
+                            sp.pid,
+                            sp.value_summary_for(Lang::En),
+                            sp.details_for(Lang::En),
+                            sp.exe_path
+                        );
+                    }
+                }
+                let _ = writeln!(out);
+
+                let _ = writeln!(
+                    out,
+                    "--- 5. ACTIVE PROCESSES SNAPSHOT (top {}) ----------------------------",
+                    st.top_processes.len().min(25)
+                );
+                for p in st.top_processes.iter().take(25) {
+                    let _ = writeln!(
+                        out,
+                        "  PID {:>6} | {:<26} | CPU {:>5.1}% | R {:>10} | W {:>10} | Net: {} conns ({}) | {}",
+                        p.pid,
+                        p.name,
+                        p.cpu_pct,
+                        format_bytes_per_sec(p.disk_read_bps),
+                        format_bytes_per_sec(p.disk_write_bps),
+                        p.net_conns,
+                        if p.remote_endpoints.is_empty() {
+                            "-"
+                        } else {
+                            &p.remote_endpoints
+                        },
+                        p.exe_path
+                    );
+                }
+            }
         }
 
         out
@@ -755,9 +1224,14 @@ mod tests {
             });
         }
 
-        let report = ctx.export_report_pl();
-        assert!(report.contains("GHOST TOUCH"));
-        assert!(report.contains("DOTYK (Ekran)"));
+        let report_pl = ctx.export_report_pl();
+        assert!(report_pl.contains("GHOST TOUCH"));
+        assert!(report_pl.contains("DOTYK (Ekran)"));
+
+        let report_en = ctx.export_report(Lang::En);
+        assert!(report_en.contains("DIAGNOSTIC REPORT"));
+        assert!(report_en.contains("TOUCH (Screen)"));
+        assert!(report_en.contains("BOTTOM"));
 
         let now = get_tick_ms();
         ctx.paused.store(true, Ordering::Relaxed);
@@ -769,5 +1243,83 @@ mod tests {
         assert_eq!(st.touch_clicks_count, 0);
         assert!(st.inputs.is_empty());
         assert!(st.sysmon_alive);
+    }
+
+    #[test]
+    fn test_bilingual_localization_and_screen_zone_parsing() {
+        assert_eq!(SpikeKind::Cpu.label(Lang::Pl), "CPU");
+        assert_eq!(SpikeKind::Disk.label(Lang::Pl), "DYSK");
+        assert_eq!(SpikeKind::Network.label(Lang::Pl), "SIEĆ");
+        assert_eq!(SpikeKind::Disk.label(Lang::En), "DISK");
+        assert_eq!(SpikeKind::Network.label(Lang::En), "NETWORK");
+
+        assert_eq!(InputEventKind::CursorJump.label(Lang::Pl), "Skok kursora!");
+        assert_eq!(InputEventKind::CursorJump.label(Lang::En), "Cursor Jump!");
+
+        let inj_empty = InputOrigin::SoftwareInjected {
+            lower_il: true,
+            suspect_processes: "brak widocznego procesu user-mode".to_string(),
+        };
+        assert_eq!(inj_empty.short_label(Lang::En), "PROGRAM (SendInput)");
+        assert_eq!(
+            inj_empty.detail(Lang::En),
+            "lower-IL injection | no visible user-mode process"
+        );
+
+        let default_mouse = InputOrigin::PhysicalMouse {
+            device_name: "HID Mysz".to_string(),
+        };
+        assert_eq!(
+            default_mouse.detail(Lang::En),
+            "Physical HID mouse / touchpad"
+        );
+
+        let make_ev = |is_bottom: bool, zone: &str| MouseInputEvent {
+            id: 1,
+            timestamp_str: "12:00:00.000".to_string(),
+            idle_secs_before: 10,
+            kind: InputEventKind::LeftDown,
+            x: 100,
+            y: 100,
+            is_bottom_zone: is_bottom,
+            screen_zone: zone.to_string(),
+            origin: InputOrigin::PhysicalMouse {
+                device_name: String::new(),
+            },
+            target_process: "(brak procesu)".to_string(),
+            target_window: "(brak okna)".to_string(),
+            foreground_process: "(brak okna aktywnego)".to_string(),
+        };
+
+        let ev_bot = make_ev(true, "DÓŁ EKRANU (97% wys.)");
+        assert_eq!(ev_bot.screen_zone_for(Lang::Pl), "DÓŁ EKRANU (97% wys.)");
+        assert_eq!(ev_bot.screen_zone_short(Lang::Pl), "DÓŁ (97%)");
+        assert_eq!(ev_bot.screen_zone_for(Lang::En), "BOTTOM (97%)");
+        assert_eq!(ev_bot.screen_zone_short(Lang::En), "BOTTOM (97%)");
+
+        let ev_top_neg = make_ev(false, "Góra ekranu (-12% wys.)");
+        assert_eq!(ev_top_neg.screen_zone_short(Lang::Pl), "GÓRA (-12%)");
+        assert_eq!(ev_top_neg.screen_zone_for(Lang::En), "TOP (-12%)");
+
+        let ev_no_pct = make_ev(true, "DÓŁ EKRANU");
+        assert_eq!(ev_no_pct.screen_zone_short(Lang::Pl), "DÓŁ");
+        assert_eq!(ev_no_pct.screen_zone_for(Lang::En), "BOTTOM");
+
+        assert_eq!(localize_sentinel("(brak procesu)", Lang::En), "(no process)");
+        assert_eq!(
+            localize_sentinel("PID 42 (proces systemowy/chroniony)", Lang::En),
+            "PID 42 (system/protected process)"
+        );
+
+        let ctx = SharedContext::new();
+        assert_eq!(ctx.launch_options(), GuiOptions::default());
+        let opts = GuiOptions {
+            initial_lang: Lang::En,
+            initial_tab: ViewTab::Spikes,
+            initial_select_row: Some(2),
+            preview_mode: true,
+        };
+        ctx.set_launch_options(opts.clone());
+        assert_eq!(ctx.launch_options(), opts);
     }
 }

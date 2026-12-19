@@ -2,8 +2,11 @@
 
 pub mod gui;
 pub mod inputmon;
+pub mod preview;
 pub mod sysmon;
 pub mod types;
+
+use types::{GuiOptions, Lang, ViewTab};
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
@@ -171,6 +174,74 @@ fn run_self_test(out_file: Option<&str>) -> i32 {
     }
 }
 
+fn parse_lang(val: &str) -> Option<Lang> {
+    if val.eq_ignore_ascii_case("pl") {
+        Some(Lang::Pl)
+    } else if val.eq_ignore_ascii_case("en") {
+        Some(Lang::En)
+    } else {
+        None
+    }
+}
+
+fn parse_tab(val: &str) -> Option<ViewTab> {
+    if val.eq_ignore_ascii_case("inputs") {
+        Some(ViewTab::Inputs)
+    } else if val.eq_ignore_ascii_case("spikes") {
+        Some(ViewTab::Spikes)
+    } else if val.eq_ignore_ascii_case("processes") || val.eq_ignore_ascii_case("procs") {
+        Some(ViewTab::Processes)
+    } else {
+        None
+    }
+}
+
+fn parse_gui_options(args: &[String]) -> GuiOptions {
+    let mut opts = GuiOptions::default();
+    let mut i = 1usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--preview" {
+            opts.preview_mode = true;
+        } else if arg == "--lang" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(lang) = parse_lang(next) {
+                    opts.initial_lang = lang;
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            if let Some(lang) = parse_lang(val) {
+                opts.initial_lang = lang;
+            }
+        } else if arg == "--tab" {
+            if let Some(next) = args.get(i + 1) {
+                if let Some(tab) = parse_tab(next) {
+                    opts.initial_tab = tab;
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--tab=") {
+            if let Some(tab) = parse_tab(val) {
+                opts.initial_tab = tab;
+            }
+        } else if arg == "--select-row" {
+            if let Some(next) = args.get(i + 1) {
+                if let Ok(idx) = next.trim().parse::<usize>() {
+                    opts.initial_select_row = Some(idx);
+                    i += 1;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--select-row=") {
+            if let Ok(idx) = val.trim().parse::<usize>() {
+                opts.initial_select_row = Some(idx);
+            }
+        }
+        i += 1;
+    }
+    opts
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -183,21 +254,90 @@ fn main() {
         std::process::exit(code);
     }
 
+    let opts = parse_gui_options(&args);
+    let lang = opts.initial_lang;
+    let preview_mode = opts.preview_mode;
+
     let ctx = types::SharedContext::new();
-    let sys_handle = sysmon::spawn_sysmon(ctx.clone());
-    let inp_handle = inputmon::spawn_inputmon(ctx.clone());
+    if preview_mode {
+        preview::populate_preview_context(&ctx);
+    }
+    ctx.set_launch_options(opts);
+
+    let (sys_handle, inp_handle) = if preview_mode {
+        (None, None)
+    } else {
+        (
+            Some(sysmon::spawn_sysmon(ctx.clone())),
+            Some(inputmon::spawn_inputmon(ctx.clone())),
+        )
+    };
 
     let gui_result = gui::run_gui(ctx.clone());
 
     ctx.shutdown.store(true, Ordering::SeqCst);
-    let _ = sys_handle.join();
-    let _ = inp_handle.join();
+    if let Some(h) = sys_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = inp_handle {
+        let _ = h.join();
+    }
 
     if let Err(err) = gui_result {
-        show_error_box(
-            "Idle Strażnik — Błąd interfejsu",
-            &format!("Nie udało się uruchomić okna programu:\n{}", err),
-        );
+        let (title, msg) = match lang {
+            Lang::Pl => (
+                "Idle Strażnik — Błąd interfejsu",
+                format!("Nie udało się uruchomić okna programu:\n{}", err),
+            ),
+            Lang::En => (
+                "Idle Guardian — UI Error",
+                format!("Failed to launch the application window:\n{}", err),
+            ),
+        };
+        show_error_box(title, &msg);
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_gui_options_parsing() {
+        let args: Vec<String> = [
+            "idle-guardian.exe",
+            "--preview",
+            "--lang",
+            "en",
+            "--tab",
+            "spikes",
+            "--select-row",
+            "0",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let opts = parse_gui_options(&args);
+        assert!(opts.preview_mode);
+        assert_eq!(opts.initial_lang, Lang::En);
+        assert_eq!(opts.initial_tab, ViewTab::Spikes);
+        assert_eq!(opts.initial_select_row, Some(0));
+
+        let args_eq: Vec<String> = [
+            "idle-guardian.exe",
+            "--lang=pl",
+            "--tab=processes",
+            "--select-row=3",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let opts_eq = parse_gui_options(&args_eq);
+        assert!(!opts_eq.preview_mode);
+        assert_eq!(opts_eq.initial_lang, Lang::Pl);
+        assert_eq!(opts_eq.initial_tab, ViewTab::Processes);
+        assert_eq!(opts_eq.initial_select_row, Some(3));
     }
 }
