@@ -1,0 +1,3228 @@
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use crate::types::{
+    format_bytes_per_sec, get_tick_ms, InputEventKind, InputOrigin, MouseInputEvent, ProcessSnap,
+    SharedContext, SpikeEvent, SpikeKind, HISTORY_LEN,
+};
+
+type BOOL = i32;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+type HANDLE = *mut c_void;
+type HWND = HANDLE;
+type HINSTANCE = HANDLE;
+type HMENU = HANDLE;
+type HICON = HANDLE;
+type HCURSOR = HANDLE;
+type HBRUSH = HANDLE;
+type HPEN = HANDLE;
+type HFONT = HANDLE;
+type HDC = HANDLE;
+type HBITMAP = HANDLE;
+type HGDIOBJ = HANDLE;
+type WNDPROC = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>;
+type LPOFNHOOKPROC = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> usize>;
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+// Dark theme palette
+const CLR_BG_MAIN: u32 = rgb(13, 17, 23); // #0D1117
+const CLR_BG_CARD: u32 = rgb(22, 27, 34); // #161B22
+const CLR_BG_INSPECTOR: u32 = rgb(18, 24, 33); // #121821
+const CLR_BG_BTN: u32 = rgb(33, 38, 45); // #21262D
+const CLR_BG_BTN_PRESSED: u32 = rgb(48, 54, 61); // #30363D
+const CLR_BG_BTN_ARM: u32 = rgb(19, 44, 33); // #132C21
+const CLR_BG_BTN_PAUSED: u32 = rgb(59, 40, 12); // #3B280C
+const CLR_BG_TAB_ACTIVE: u32 = rgb(30, 41, 59); // #1E293B
+const CLR_BG_TAB_INACTIVE: u32 = rgb(20, 25, 32); // #141920
+const CLR_BORDER: u32 = rgb(48, 54, 61); // #30363D
+const CLR_BORDER_LIGHT: u32 = rgb(68, 76, 86); // #444C56
+
+const CLR_TEXT_PRIMARY: u32 = rgb(230, 237, 243); // #E6EDF3
+const CLR_TEXT_SECONDARY: u32 = rgb(139, 148, 158); // #8B949E
+const CLR_TEXT_DIM: u32 = rgb(88, 96, 105); // #586069
+
+const CLR_ACCENT_GREEN: u32 = rgb(63, 185, 80); // #3FB950
+const CLR_ACCENT_AMBER: u32 = rgb(210, 153, 34); // #D29922
+const CLR_ACCENT_AMBER_TEXT: u32 = rgb(242, 204, 96); // #F2CC60
+const CLR_ACCENT_RED: u32 = rgb(248, 81, 73); // #F85149
+const CLR_ACCENT_RED_TEXT: u32 = rgb(255, 123, 114); // #FF7B72
+const CLR_ACCENT_PURPLE: u32 = rgb(163, 113, 247); // #A371F7
+const CLR_ACCENT_PURPLE_TEXT: u32 = rgb(210, 168, 255); // #D2A8FF
+const CLR_ACCENT_BLUE: u32 = rgb(88, 166, 255); // #58A6FF
+const CLR_ACCENT_CYAN_TEXT: u32 = rgb(121, 192, 255); // #79C0FF
+const CLR_ACCENT_ORANGE: u32 = rgb(255, 166, 87); // #FFA657
+
+// Sparkline colors
+const CLR_SPARK_CPU_LINE: u32 = rgb(88, 166, 255);
+const CLR_SPARK_CPU_FILL: u32 = rgb(18, 42, 72);
+const CLR_SPARK_DISK_LINE: u32 = rgb(63, 185, 80);
+const CLR_SPARK_DISK_FILL: u32 = rgb(18, 46, 31);
+const CLR_SPARK_NET_LINE: u32 = rgb(188, 140, 255);
+const CLR_SPARK_NET_FILL: u32 = rgb(39, 25, 62);
+const CLR_SPARK_GRID: u32 = rgb(33, 39, 48);
+
+// ListView row highlight colors
+const CLR_ROW_EVEN_BG: u32 = rgb(15, 20, 27);
+const CLR_ROW_ODD_BG: u32 = rgb(20, 26, 35);
+const CLR_ROW_NORMAL_FG: u32 = rgb(220, 228, 236);
+
+const CLR_ROW_TOUCH_BG: u32 = rgb(72, 24, 28);
+const CLR_ROW_TOUCH_FG: u32 = rgb(255, 190, 184);
+
+const CLR_ROW_BOTTOM_BG: u32 = rgb(54, 32, 18);
+const CLR_ROW_BOTTOM_FG: u32 = rgb(255, 210, 164);
+
+const CLR_ROW_INJECTED_BG: u32 = rgb(58, 26, 82);
+const CLR_ROW_INJECTED_FG: u32 = rgb(234, 192, 255);
+
+const CLR_ROW_SPIKE_CPU_BG: u32 = rgb(18, 44, 70);
+const CLR_ROW_SPIKE_CPU_FG: u32 = rgb(168, 216, 255);
+
+const CLR_ROW_SPIKE_DISK_BG: u32 = rgb(18, 50, 35);
+const CLR_ROW_SPIKE_DISK_FG: u32 = rgb(148, 240, 178);
+
+const CLR_ROW_SPIKE_NET_BG: u32 = rgb(56, 39, 16);
+const CLR_ROW_SPIKE_NET_FG: u32 = rgb(250, 214, 134);
+
+const CLR_ROW_PROC_HOT_BG: u32 = rgb(24, 36, 52);
+const CLR_ROW_PROC_HOT_FG: u32 = rgb(235, 242, 250);
+
+// Win32 window styles & messages
+const CS_HREDRAW: u32 = 0x0002;
+const CS_VREDRAW: u32 = 0x0001;
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000;
+const WS_CLIPCHILDREN: u32 = 0x02000000;
+const WS_CHILD: u32 = 0x40000000;
+const WS_VISIBLE: u32 = 0x10000000;
+const WS_TABSTOP: u32 = 0x00010000;
+const WS_VSCROLL: u32 = 0x00200000;
+
+const BS_OWNERDRAW: u32 = 0x0000000B;
+
+const ES_MULTILINE: u32 = 0x0004;
+const ES_AUTOVSCROLL: u32 = 0x0040;
+const ES_READONLY: u32 = 0x0800;
+
+const LVS_REPORT: u32 = 0x0001;
+const LVS_SINGLESEL: u32 = 0x0004;
+const LVS_SHOWSELALWAYS: u32 = 0x0008;
+const LVS_EX_GRIDLINES: usize = 0x00000001;
+const LVS_EX_FULLROWSELECT: usize = 0x00000020;
+const LVS_EX_LABELTIP: usize = 0x00004000;
+const LVS_EX_DOUBLEBUFFER: usize = 0x00010000;
+
+const ICC_LISTVIEW_CLASSES: u32 = 0x00000001;
+const ICC_TAB_CLASSES: u32 = 0x00000008;
+
+const SW_SHOW: i32 = 5;
+const GWLP_WNDPROC: i32 = -4;
+const GWLP_USERDATA: i32 = -21;
+
+const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_SETREDRAW: u32 = 0x000B;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_DRAWITEM: u32 = 0x002B;
+const WM_SETFONT: u32 = 0x0030;
+const WM_NOTIFY: u32 = 0x004E;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_COMMAND: u32 = 0x0111;
+const WM_TIMER: u32 = 0x0113;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+
+const ODS_SELECTED: u32 = 0x0001;
+
+// ListView messages & structs
+const LVM_FIRST: u32 = 0x1000;
+const LVM_SETBKCOLOR: u32 = LVM_FIRST + 1;
+const LVM_DELETEITEM: u32 = LVM_FIRST + 8;
+const LVM_DELETEALLITEMS: u32 = LVM_FIRST + 9;
+const LVM_DELETECOLUMN: u32 = LVM_FIRST + 28;
+const LVM_GETHEADER: u32 = LVM_FIRST + 31;
+const LVM_SETTEXTCOLOR: u32 = LVM_FIRST + 36;
+const LVM_SETTEXTBKCOLOR: u32 = LVM_FIRST + 38;
+const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
+const LVM_SETEXTENDEDLISTVIEWSTYLE: u32 = LVM_FIRST + 54;
+const LVM_INSERTITEMW: u32 = LVM_FIRST + 77;
+const LVM_INSERTCOLUMNW: u32 = LVM_FIRST + 97;
+const LVM_SETITEMTEXTW: u32 = LVM_FIRST + 116;
+
+const LVCF_FMT: u32 = 0x0001;
+const LVCF_WIDTH: u32 = 0x0002;
+const LVCF_TEXT: u32 = 0x0004;
+const LVCF_SUBITEM: u32 = 0x0008;
+const LVCFMT_LEFT: i32 = 0x0000;
+const LVCFMT_RIGHT: i32 = 0x0001;
+
+const LVIF_TEXT: u32 = 0x0001;
+const LVIF_STATE: u32 = 0x0008;
+const LVIS_SELECTED: u32 = 0x0002;
+
+// Header messages
+const HDM_FIRST: u32 = 0x1200;
+const HDM_GETITEMW: u32 = HDM_FIRST + 11;
+const HDI_TEXT: u32 = 0x0002;
+const HDI_FORMAT: u32 = 0x0004;
+const HDF_RIGHT: i32 = 0x0001;
+const HDF_CENTER: i32 = 0x0002;
+
+// Notifications & CustomDraw
+const NM_CLICK: u32 = (-2i32) as u32;
+const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
+const LVN_ITEMCHANGED: u32 = (-101i32) as u32;
+
+const CDDS_PREPAINT: u32 = 0x00000001;
+const CDDS_ITEM: u32 = 0x00010000;
+const CDDS_ITEMPREPAINT: u32 = CDDS_ITEM | CDDS_PREPAINT;
+
+const CDRF_DODEFAULT: LRESULT = 0x00000000;
+const CDRF_NEWFONT: LRESULT = 0x00000002;
+const CDRF_SKIPDEFAULT: LRESULT = 0x00000004;
+const CDRF_NOTIFYITEMDRAW: LRESULT = 0x00000020;
+
+const CDIS_SELECTED: u32 = 0x0001;
+
+// GDI & DrawText constants
+const LOGPIXELSY: i32 = 90;
+const TRANSPARENT: i32 = 1;
+const PS_SOLID: i32 = 0;
+const NULL_PEN: i32 = 8;
+const SRCCOPY: u32 = 0x00CC0020;
+const DEFAULT_CHARSET: u32 = 1;
+const CLEARTYPE_QUALITY: u32 = 5;
+
+const DT_LEFT: u32 = 0x00000000;
+const DT_CENTER: u32 = 0x00000001;
+const DT_RIGHT: u32 = 0x00000002;
+const DT_VCENTER: u32 = 0x00000004;
+const DT_SINGLELINE: u32 = 0x00000020;
+const DT_NOPREFIX: u32 = 0x00000800;
+const DT_CALCRECT: u32 = 0x00000400;
+const DT_END_ELLIPSIS: u32 = 0x00008000;
+
+// Common Dialog & MessageBox
+const OFN_OVERWRITEPROMPT: u32 = 0x00000002;
+const OFN_NOCHANGEDIR: u32 = 0x00000008;
+const OFN_PATHMUSTEXIST: u32 = 0x00000800;
+const OFN_EXPLORER: u32 = 0x00080000;
+
+const MB_ICONERROR: u32 = 0x00000010;
+const MB_ICONINFORMATION: u32 = 0x00000040;
+
+const SM_CXSCREEN: i32 = 0;
+const SM_CYSCREEN: i32 = 1;
+const IDC_ARROW_ID: usize = 32512;
+const IDI_APPLICATION_ID: usize = 32512;
+
+// Child control IDs & Timers
+const IDC_BTN_ARM: usize = 101;
+const IDC_BTN_PAUSE: usize = 102;
+const IDC_BTN_SAVE: usize = 103;
+const IDC_CHK_IDLE: usize = 104;
+const IDC_CHK_MOVES: usize = 105;
+const IDC_TAB_INPUTS: usize = 111;
+const IDC_TAB_SPIKES: usize = 112;
+const IDC_TAB_PROCS: usize = 113;
+const IDC_LISTVIEW: usize = 201;
+const IDC_INSPECTOR: usize = 202;
+
+const TIMER_ID_REFRESH: usize = 1;
+const TIMER_ID_AUTOCLOSE: usize = 2;
+const MAX_DISPLAY_ROWS: usize = 400;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct PAINTSTRUCT {
+    hdc: HDC,
+    f_erase: BOOL,
+    rc_paint: RECT,
+    f_restore: BOOL,
+    f_inc_update: BOOL,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct WNDCLASSEXW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: WNDPROC,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: HICON,
+    h_cursor: HCURSOR,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: HICON,
+}
+
+#[repr(C)]
+struct CREATESTRUCTW {
+    lp_create_params: *mut c_void,
+    h_instance: HINSTANCE,
+    h_menu: HMENU,
+    hwnd_parent: HWND,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: i32,
+    lpsz_name: *const u16,
+    lpsz_class: *const u16,
+    dw_ex_style: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MSG {
+    hwnd: HWND,
+    message: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+    time: u32,
+    pt: POINT,
+}
+
+#[repr(C)]
+struct MINMAXINFO {
+    pt_reserved: POINT,
+    pt_max_size: POINT,
+    pt_max_position: POINT,
+    pt_min_track_size: POINT,
+    pt_max_track_size: POINT,
+}
+
+#[repr(C)]
+struct INITCOMMONCONTROLSEX {
+    dw_size: u32,
+    dw_icc: u32,
+}
+
+#[repr(C)]
+struct DRAWITEMSTRUCT {
+    ctl_type: u32,
+    ctl_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    hwnd_item: HWND,
+    hdc: HDC,
+    rc_item: RECT,
+    item_data: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NMHDR {
+    hwnd_from: HWND,
+    id_from: usize,
+    code: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NMCUSTOMDRAW {
+    hdr: NMHDR,
+    dw_draw_stage: u32,
+    hdc: HDC,
+    rc: RECT,
+    dw_item_spec: usize,
+    u_item_state: u32,
+    l_item_lparam: isize,
+}
+
+#[repr(C)]
+struct NMLVCUSTOMDRAW {
+    nmcd: NMCUSTOMDRAW,
+    clr_text: u32,
+    clr_text_bk: u32,
+    i_sub_item: i32,
+    dw_item_type: u32,
+    clr_face: u32,
+    i_icon_effect: i32,
+    i_icon_phase: i32,
+    i_part_id: i32,
+    i_state_id: i32,
+    rc_text: RECT,
+    u_align: u32,
+}
+
+#[repr(C)]
+struct NMLISTVIEW {
+    hdr: NMHDR,
+    i_item: i32,
+    i_sub_item: i32,
+    u_new_state: u32,
+    u_old_state: u32,
+    u_changed: u32,
+    pt_action: POINT,
+    l_param: isize,
+}
+
+#[repr(C)]
+struct NMITEMACTIVATE {
+    hdr: NMHDR,
+    i_item: i32,
+    i_sub_item: i32,
+    u_new_state: u32,
+    u_old_state: u32,
+    u_changed: u32,
+    pt_action: POINT,
+    l_param: isize,
+    u_key_flags: u32,
+}
+
+#[repr(C)]
+struct LVCOLUMNW {
+    mask: u32,
+    fmt: i32,
+    cx: i32,
+    psz_text: *mut u16,
+    cch_text_max: i32,
+    i_sub_item: i32,
+    i_image: i32,
+    i_order: i32,
+    cx_min: i32,
+    cx_default: i32,
+    cx_ideal: i32,
+}
+
+#[repr(C)]
+struct LVITEMW {
+    mask: u32,
+    i_item: i32,
+    i_sub_item: i32,
+    state: u32,
+    state_mask: u32,
+    psz_text: *mut u16,
+    cch_text_max: i32,
+    i_image: i32,
+    l_param: isize,
+    i_indent: i32,
+    i_group_id: i32,
+    c_columns: u32,
+    pu_columns: *mut u32,
+    pi_col_fmt: *mut i32,
+    i_group: i32,
+}
+
+#[repr(C)]
+struct HDITEMW {
+    mask: u32,
+    cxy: i32,
+    psz_text: *mut u16,
+    hbm: HBITMAP,
+    cch_text_max: i32,
+    fmt: i32,
+    l_param: isize,
+    i_image: i32,
+    i_order: i32,
+    type_: u32,
+    pv_filter: *mut c_void,
+    state: u32,
+}
+
+#[repr(C)]
+struct OPENFILENAMEW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: HINSTANCE,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: LPOFNHOOKPROC,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetProcessDPIAware() -> BOOL;
+    fn RegisterClassExW(lpwcx: *const c_void) -> u16;
+    fn UnregisterClassW(lp_class_name: *const u16, h_instance: HINSTANCE) -> BOOL;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: HWND,
+        h_menu: HMENU,
+        h_instance: HINSTANCE,
+        lp_param: *mut c_void,
+    ) -> HWND;
+    fn DestroyWindow(h_wnd: HWND) -> BOOL;
+    fn ShowWindow(h_wnd: HWND, n_cmd_show: i32) -> BOOL;
+    fn UpdateWindow(h_wnd: HWND) -> BOOL;
+    fn GetMessageW(
+        lp_msg: *mut c_void,
+        h_wnd: HWND,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+    ) -> BOOL;
+    fn TranslateMessage(lp_msg: *const c_void) -> BOOL;
+    fn DispatchMessageW(lp_msg: *const c_void) -> LRESULT;
+    fn PostQuitMessage(n_exit_code: i32);
+    fn PostMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> BOOL;
+    fn SendMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn DefWindowProcW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn CallWindowProcW(
+        lp_prev_wnd_func: WNDPROC,
+        h_wnd: HWND,
+        msg: u32,
+        w_param: WPARAM,
+        l_param: LPARAM,
+    ) -> LRESULT;
+    fn SetWindowLongPtrW(h_wnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
+    fn GetWindowLongPtrW(h_wnd: HWND, n_index: i32) -> isize;
+    fn MoveWindow(
+        h_wnd: HWND,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        b_repaint: BOOL,
+    ) -> BOOL;
+    fn GetClientRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
+    fn InvalidateRect(h_wnd: HWND, lp_rect: *const RECT, b_erase: BOOL) -> BOOL;
+    fn BeginPaint(h_wnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
+    fn EndPaint(h_wnd: HWND, lp_paint: *const PAINTSTRUCT) -> BOOL;
+    fn GetDC(h_wnd: HWND) -> HDC;
+    fn ReleaseDC(h_wnd: HWND, h_dc: HDC) -> i32;
+    fn FillRect(h_dc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    fn FrameRect(h_dc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    fn DrawTextW(
+        hdc: HDC,
+        lpch_text: *const u16,
+        cch_text: i32,
+        lprc: *mut RECT,
+        format: u32,
+    ) -> i32;
+    fn SetWindowTextW(h_wnd: HWND, lp_string: *const u16) -> BOOL;
+    fn GetFocus() -> HWND;
+    fn SetTimer(
+        h_wnd: HWND,
+        n_id_event: usize,
+        u_elapse: u32,
+        lp_timer_func: *const c_void,
+    ) -> usize;
+    fn KillTimer(h_wnd: HWND, u_id_event: usize) -> BOOL;
+    fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
+    fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
+    fn MessageBoxW(
+        h_wnd: HWND,
+        lp_text: *const u16,
+        lp_caption: *const u16,
+        u_type: u32,
+    ) -> i32;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
+    fn CreateFontW(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        psz_face_name: *const u16,
+    ) -> HFONT;
+    fn CreateSolidBrush(color: u32) -> HBRUSH;
+    fn CreatePen(i_style: i32, c_width: i32, color: u32) -> HPEN;
+    fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
+    fn DeleteObject(ho: HGDIOBJ) -> BOOL;
+    fn CreateCompatibleDC(hdc: HDC) -> HDC;
+    fn DeleteDC(hdc: HDC) -> BOOL;
+    fn CreateCompatibleBitmap(hdc: HDC, cx: i32, cy: i32) -> HBITMAP;
+    fn BitBlt(
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: HDC,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> BOOL;
+    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    fn SetBkColor(hdc: HDC, color: u32) -> u32;
+    fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    fn Polyline(hdc: HDC, apt: *const POINT, cpt: i32) -> BOOL;
+    fn Polygon(hdc: HDC, apt: *const POINT, cpt: i32) -> BOOL;
+    fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
+    fn LineTo(hdc: HDC, x: i32, y: i32) -> BOOL;
+    fn GetStockObject(i: i32) -> HGDIOBJ;
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn InitCommonControlsEx(picce: *const INITCOMMONCONTROLSEX) -> BOOL;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(
+        hwnd: HWND,
+        psz_sub_app_name: *const u16,
+        psz_sub_id_list: *const u16,
+    ) -> i32;
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetSaveFileNameW(arg1: *mut OPENFILENAMEW) -> BOOL;
+    fn CommDlgExtendedError() -> u32;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+fn format_idle_pl(secs: u64) -> String {
+    if secs >= 3600 {
+        format!(
+            "{}g {:02}m {:02}s",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        )
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn format_idle_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}g {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn diagnostic_verdict_pl(
+    touch_clicks: u64,
+    injected_clicks: u64,
+    bottom_events: u64,
+    spikes_count: usize,
+) -> (&'static str, u32) {
+    if touch_clicks > 0 && injected_clicks > 0 {
+        (
+            "UWAGA: Wykryto zarówno kliknięcia z digitizera dotykowego, jak i programowe wstrzyknięcia (SendInput)!",
+            CLR_ACCENT_RED_TEXT,
+        )
+    } else if touch_clicks > 0 {
+        (
+            "Wykryto kliknięcia z digitizera dotykowego (możliwy uszkodzony ekran dotykowy / ghost touch!)",
+            CLR_ACCENT_RED_TEXT,
+        )
+    } else if injected_clicks > 0 {
+        (
+            "Wykryto programowe wstrzyknięcia kliknięć (SendInput — sprawdź kolumnę Podejrzany proces!)",
+            CLR_ACCENT_PURPLE_TEXT,
+        )
+    } else if bottom_events > 0 {
+        (
+            "Aktywność w dolnej strefie ekranu (Mysz HID — brak sygnałów z digitizera dotykowego ani SendInput).",
+            CLR_ACCENT_AMBER_TEXT,
+        )
+    } else if spikes_count > 0 {
+        (
+            "Brak podejrzanych kliknięć; zarejestrowano nagłe skoki zasobów (sprawdź zakładkę Nagłe Skoki).",
+            CLR_ACCENT_CYAN_TEXT,
+        )
+    } else {
+        (
+            "Oczekiwanie na anomalie w bezczynności... Kliknij [Uzbrój / Wyczyść] przed odejściem od PC.",
+            CLR_TEXT_SECONDARY,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewTab {
+    Inputs,
+    Spikes,
+    Processes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowHighlight {
+    Normal,
+    TouchOrBottomIdle,
+    BottomZone,
+    SoftwareInjected,
+    SpikeCpu,
+    SpikeDisk,
+    SpikeNet,
+    ProcessHot,
+}
+
+impl RowHighlight {
+    fn colors(self, row_idx: usize) -> (u32, u32) {
+        match self {
+            RowHighlight::Normal => {
+                let bg = if row_idx % 2 == 0 {
+                    CLR_ROW_EVEN_BG
+                } else {
+                    CLR_ROW_ODD_BG
+                };
+                (CLR_ROW_NORMAL_FG, bg)
+            }
+            RowHighlight::TouchOrBottomIdle => (CLR_ROW_TOUCH_FG, CLR_ROW_TOUCH_BG),
+            RowHighlight::BottomZone => (CLR_ROW_BOTTOM_FG, CLR_ROW_BOTTOM_BG),
+            RowHighlight::SoftwareInjected => (CLR_ROW_INJECTED_FG, CLR_ROW_INJECTED_BG),
+            RowHighlight::SpikeCpu => (CLR_ROW_SPIKE_CPU_FG, CLR_ROW_SPIKE_CPU_BG),
+            RowHighlight::SpikeDisk => (CLR_ROW_SPIKE_DISK_FG, CLR_ROW_SPIKE_DISK_BG),
+            RowHighlight::SpikeNet => (CLR_ROW_SPIKE_NET_FG, CLR_ROW_SPIKE_NET_BG),
+            RowHighlight::ProcessHot => (CLR_ROW_PROC_HOT_FG, CLR_ROW_PROC_HOT_BG),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewSignature {
+    Empty,
+    Inputs {
+        total_len: usize,
+        newest_id: u64,
+        oldest_id: u64,
+        only_idle: bool,
+        log_moves: bool,
+    },
+    Spikes {
+        total_len: usize,
+        newest_id: u64,
+        oldest_id: u64,
+        only_idle: bool,
+    },
+    Processes {
+        sec_bucket: u64,
+    },
+}
+
+#[derive(Clone, Default)]
+struct HeaderSnapshot {
+    paused: bool,
+    idle_secs: u64,
+    sysmon_alive: bool,
+    inputmon_alive: bool,
+    touch_clicks_count: u64,
+    injected_clicks_count: u64,
+    hardware_mouse_clicks_count: u64,
+    bottom_screen_events_count: u64,
+    only_idle_filter: bool,
+    idle_threshold_secs: u64,
+    log_mouse_moves: bool,
+    total_cpu_pct: f32,
+    total_disk_read_bps: u64,
+    total_disk_write_bps: u64,
+    total_net_rx_bps: u64,
+    total_net_tx_bps: u64,
+    cpu_history: Vec<f32>,
+    disk_history: Vec<u64>,
+    net_history: Vec<u64>,
+    inputs_count: usize,
+    spikes_count: usize,
+    procs_count: usize,
+}
+
+struct PreparedRow {
+    entity_id: u64,
+    highlight: RowHighlight,
+    cells: Vec<String>,
+    detail_text: String,
+}
+
+struct TableMeta {
+    row_highlights: Vec<RowHighlight>,
+    row_ids: Vec<u64>,
+    row_details: Vec<String>,
+    cached_cells: Vec<Vec<String>>,
+    last_sig: ViewSignature,
+    selected_id: Option<u64>,
+}
+
+impl Default for TableMeta {
+    fn default() -> Self {
+        Self {
+            row_highlights: Vec::new(),
+            row_ids: Vec::new(),
+            row_details: Vec::new(),
+            cached_cells: Vec::new(),
+            last_sig: ViewSignature::Empty,
+            selected_id: None,
+        }
+    }
+}
+
+struct GdiResources {
+    font_ui: HFONT,
+    font_bold: HFONT,
+    font_banner: HFONT,
+    br_bg_main: HBRUSH,
+    br_bg_card: HBRUSH,
+    br_bg_inspector: HBRUSH,
+    br_bg_btn: HBRUSH,
+    br_bg_btn_pressed: HBRUSH,
+    br_bg_btn_arm: HBRUSH,
+    br_bg_btn_paused: HBRUSH,
+    br_bg_tab_active: HBRUSH,
+    br_bg_tab_inactive: HBRUSH,
+    br_border: HBRUSH,
+    br_border_light: HBRUSH,
+    br_accent_green: HBRUSH,
+    br_accent_amber: HBRUSH,
+    br_accent_red: HBRUSH,
+    br_accent_purple: HBRUSH,
+    br_accent_blue: HBRUSH,
+    br_spark_cpu_fill: HBRUSH,
+    br_spark_disk_fill: HBRUSH,
+    br_spark_net_fill: HBRUSH,
+    pen_spark_cpu: HPEN,
+    pen_spark_disk: HPEN,
+    pen_spark_net: HPEN,
+    pen_spark_grid: HPEN,
+    pen_border: HPEN,
+    pen_check_white: HPEN,
+}
+
+impl GdiResources {
+    unsafe fn create(dpi: i32) -> Self {
+        let face = to_wide("Segoe UI");
+        let h_9pt = -((9 * dpi + 36) / 72);
+        let h_10pt = -((10 * dpi + 36) / 72);
+
+        let font_ui = CreateFontW(
+            h_9pt,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            0,
+            face.as_ptr(),
+        );
+        let font_bold = CreateFontW(
+            h_9pt,
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            0,
+            face.as_ptr(),
+        );
+        let font_banner = CreateFontW(
+            h_10pt,
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            0,
+            0,
+            CLEARTYPE_QUALITY,
+            0,
+            face.as_ptr(),
+        );
+
+        let line_w = ((2 * dpi + 48) / 96).max(1);
+        let check_w = ((2 * dpi + 48) / 96).max(2);
+
+        Self {
+            font_ui,
+            font_bold,
+            font_banner,
+            br_bg_main: CreateSolidBrush(CLR_BG_MAIN),
+            br_bg_card: CreateSolidBrush(CLR_BG_CARD),
+            br_bg_inspector: CreateSolidBrush(CLR_BG_INSPECTOR),
+            br_bg_btn: CreateSolidBrush(CLR_BG_BTN),
+            br_bg_btn_pressed: CreateSolidBrush(CLR_BG_BTN_PRESSED),
+            br_bg_btn_arm: CreateSolidBrush(CLR_BG_BTN_ARM),
+            br_bg_btn_paused: CreateSolidBrush(CLR_BG_BTN_PAUSED),
+            br_bg_tab_active: CreateSolidBrush(CLR_BG_TAB_ACTIVE),
+            br_bg_tab_inactive: CreateSolidBrush(CLR_BG_TAB_INACTIVE),
+            br_border: CreateSolidBrush(CLR_BORDER),
+            br_border_light: CreateSolidBrush(CLR_BORDER_LIGHT),
+            br_accent_green: CreateSolidBrush(CLR_ACCENT_GREEN),
+            br_accent_amber: CreateSolidBrush(CLR_ACCENT_AMBER),
+            br_accent_red: CreateSolidBrush(CLR_ACCENT_RED),
+            br_accent_purple: CreateSolidBrush(CLR_ACCENT_PURPLE),
+            br_accent_blue: CreateSolidBrush(CLR_ACCENT_BLUE),
+            br_spark_cpu_fill: CreateSolidBrush(CLR_SPARK_CPU_FILL),
+            br_spark_disk_fill: CreateSolidBrush(CLR_SPARK_DISK_FILL),
+            br_spark_net_fill: CreateSolidBrush(CLR_SPARK_NET_FILL),
+            pen_spark_cpu: CreatePen(PS_SOLID, line_w, CLR_SPARK_CPU_LINE),
+            pen_spark_disk: CreatePen(PS_SOLID, line_w, CLR_SPARK_DISK_LINE),
+            pen_spark_net: CreatePen(PS_SOLID, line_w, CLR_SPARK_NET_LINE),
+            pen_spark_grid: CreatePen(PS_SOLID, 1, CLR_SPARK_GRID),
+            pen_border: CreatePen(PS_SOLID, 1, CLR_BORDER),
+            pen_check_white: CreatePen(PS_SOLID, check_w, CLR_TEXT_PRIMARY),
+        }
+    }
+}
+
+impl Drop for GdiResources {
+    fn drop(&mut self) {
+        unsafe {
+            let objs: [HGDIOBJ; 28] = [
+                self.font_ui,
+                self.font_bold,
+                self.font_banner,
+                self.br_bg_main,
+                self.br_bg_card,
+                self.br_bg_inspector,
+                self.br_bg_btn,
+                self.br_bg_btn_pressed,
+                self.br_bg_btn_arm,
+                self.br_bg_btn_paused,
+                self.br_bg_tab_active,
+                self.br_bg_tab_inactive,
+                self.br_border,
+                self.br_border_light,
+                self.br_accent_green,
+                self.br_accent_amber,
+                self.br_accent_red,
+                self.br_accent_purple,
+                self.br_accent_blue,
+                self.br_spark_cpu_fill,
+                self.br_spark_disk_fill,
+                self.br_spark_net_fill,
+                self.pen_spark_cpu,
+                self.pen_spark_disk,
+                self.pen_spark_net,
+                self.pen_spark_grid,
+                self.pen_border,
+                self.pen_check_white,
+            ];
+            for obj in objs {
+                if !obj.is_null() {
+                    let _ = DeleteObject(obj);
+                }
+            }
+        }
+    }
+}
+
+struct GuiState {
+    ctx: Arc<SharedContext>,
+    hinstance: HINSTANCE,
+    dpi: i32,
+    gdi: GdiResources,
+    hwnd: Cell<HWND>,
+    hwnd_btn_arm: Cell<HWND>,
+    hwnd_btn_pause: Cell<HWND>,
+    hwnd_btn_save: Cell<HWND>,
+    hwnd_chk_idle: Cell<HWND>,
+    hwnd_chk_moves: Cell<HWND>,
+    hwnd_tab_inputs: Cell<HWND>,
+    hwnd_tab_spikes: Cell<HWND>,
+    hwnd_tab_procs: Cell<HWND>,
+    hwnd_list: Cell<HWND>,
+    hwnd_list_header: Cell<HWND>,
+    orig_list_wndproc: Cell<isize>,
+    hwnd_inspector: Cell<HWND>,
+    active_tab: Cell<ViewTab>,
+    start_tick_ms: u64,
+    timer_ticks: Cell<u64>,
+    autoclose_ms: Cell<Option<u64>>,
+    autoclose_scheduled: Cell<bool>,
+    header_snap: RefCell<HeaderSnapshot>,
+    table_meta: RefCell<TableMeta>,
+}
+
+impl GuiState {
+    fn scale(&self, px: i32) -> i32 {
+        (px * self.dpi + 48) / 96
+    }
+
+    fn header_height(&self) -> i32 {
+        self.scale(136)
+    }
+
+    fn toolbar_height(&self) -> i32 {
+        self.scale(36)
+    }
+
+    fn tab_row_height(&self) -> i32 {
+        self.scale(32)
+    }
+
+    fn inspector_height(&self) -> i32 {
+        self.scale(48)
+    }
+
+    unsafe fn set_inspector_text(&self, text: &str) {
+        let hwnd_ed = self.hwnd_inspector.get();
+        if !hwnd_ed.is_null() {
+            let wide = to_wide(text);
+            let _ = SetWindowTextW(hwnd_ed, wide.as_ptr());
+        }
+    }
+
+    unsafe fn create_children(&self, hwnd: HWND) {
+        let btn_class = to_wide("BUTTON");
+        let edit_class = to_wide("EDIT");
+        let lv_class = to_wide("SysListView32");
+        let empty = to_wide("");
+
+        let mk_owner_btn = |id: usize| -> HWND {
+            CreateWindowExW(
+                0,
+                btn_class.as_ptr(),
+                empty.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                0,
+                0,
+                10,
+                10,
+                hwnd,
+                id as HMENU,
+                self.hinstance,
+                null_mut(),
+            )
+        };
+
+        self.hwnd_btn_arm.set(mk_owner_btn(IDC_BTN_ARM));
+        self.hwnd_btn_pause.set(mk_owner_btn(IDC_BTN_PAUSE));
+        self.hwnd_btn_save.set(mk_owner_btn(IDC_BTN_SAVE));
+        self.hwnd_chk_idle.set(mk_owner_btn(IDC_CHK_IDLE));
+        self.hwnd_chk_moves.set(mk_owner_btn(IDC_CHK_MOVES));
+        self.hwnd_tab_inputs.set(mk_owner_btn(IDC_TAB_INPUTS));
+        self.hwnd_tab_spikes.set(mk_owner_btn(IDC_TAB_SPIKES));
+        self.hwnd_tab_procs.set(mk_owner_btn(IDC_TAB_PROCS));
+
+        let hwnd_lv = CreateWindowExW(
+            0,
+            lv_class.as_ptr(),
+            empty.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            0,
+            0,
+            100,
+            100,
+            hwnd,
+            IDC_LISTVIEW as HMENU,
+            self.hinstance,
+            null_mut(),
+        );
+        self.hwnd_list.set(hwnd_lv);
+
+        let ex_styles =
+            (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES | LVS_EX_LABELTIP)
+                as isize;
+        let _ = SendMessageW(hwnd_lv, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, ex_styles);
+        let _ = SendMessageW(hwnd_lv, WM_SETFONT, self.gdi.font_ui as usize, 1);
+
+        let dark_explorer = to_wide("DarkMode_Explorer");
+        let _ = SetWindowTheme(hwnd_lv, dark_explorer.as_ptr(), null());
+        let _ = SendMessageW(hwnd_lv, LVM_SETBKCOLOR, 0, CLR_BG_MAIN as isize);
+        let _ = SendMessageW(hwnd_lv, LVM_SETTEXTBKCOLOR, 0, CLR_BG_MAIN as isize);
+        let _ = SendMessageW(hwnd_lv, LVM_SETTEXTCOLOR, 0, CLR_TEXT_PRIMARY as isize);
+
+        let hwnd_hdr = SendMessageW(hwnd_lv, LVM_GETHEADER, 0, 0) as HWND;
+        self.hwnd_list_header.set(hwnd_hdr);
+        if !hwnd_hdr.is_null() {
+            let _ = SendMessageW(hwnd_hdr, WM_SETFONT, self.gdi.font_bold as usize, 1);
+            let _ = SetWindowLongPtrW(hwnd_lv, GWLP_USERDATA, self as *const Self as isize);
+            let prev = SetWindowLongPtrW(
+                hwnd_lv,
+                GWLP_WNDPROC,
+                listview_subclass_proc as *const () as usize as isize,
+            );
+            self.orig_list_wndproc.set(prev);
+        }
+
+        let default_inspector = to_wide(
+            "Inspektor szczegółów: kliknij dowolny wiersz w tabeli powyżej, aby wyświetlić i skopiować pełną ścieżkę .exe, identyfikator urządzenia HID, podejrzany proces lub adres IP:Port.",
+        );
+        let hwnd_ed = CreateWindowExW(
+            0,
+            edit_class.as_ptr(),
+            default_inspector.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+            0,
+            0,
+            100,
+            48,
+            hwnd,
+            IDC_INSPECTOR as HMENU,
+            self.hinstance,
+            null_mut(),
+        );
+        let _ = SetWindowTheme(hwnd_ed, dark_explorer.as_ptr(), null());
+        let _ = SendMessageW(hwnd_ed, WM_SETFONT, self.gdi.font_ui as usize, 1);
+        self.hwnd_inspector.set(hwnd_ed);
+
+        self.rebuild_listview_columns();
+        self.layout_children();
+        self.refresh_ui(true);
+    }
+
+    unsafe fn layout_children(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let w = (rc.right - rc.left).max(self.scale(720));
+        let h = (rc.bottom - rc.top).max(self.scale(420));
+
+        let pad = self.scale(10);
+        let gap = self.scale(6);
+        let hdr_h = self.header_height();
+        let tb_h = self.toolbar_height();
+        let tab_h = self.tab_row_height();
+        let insp_h = self.inspector_height();
+
+        // Row 1: Action buttons (left) & filter checkboxes (right)
+        let tb_y = hdr_h + self.scale(3);
+        let btn_h = tb_h - self.scale(6);
+        let mut x = pad;
+
+        let arm_w = self.scale(130);
+        let _ = MoveWindow(self.hwnd_btn_arm.get(), x, tb_y, arm_w, btn_h, 1);
+        x += arm_w + gap;
+
+        let pause_w = self.scale(124);
+        let _ = MoveWindow(self.hwnd_btn_pause.get(), x, tb_y, pause_w, btn_h, 1);
+        x += pause_w + gap;
+
+        let save_w = self.scale(130);
+        let _ = MoveWindow(self.hwnd_btn_save.get(), x, tb_y, save_w, btn_h, 1);
+
+        let chk_moves_w = self.scale(148);
+        let chk_idle_w = self.scale(164);
+        let chk_moves_x = (w - pad - chk_moves_w).max(x + save_w + gap + chk_idle_w + gap);
+        let chk_idle_x = (chk_moves_x - gap - chk_idle_w).max(x + save_w + gap);
+
+        let _ = MoveWindow(
+            self.hwnd_chk_idle.get(),
+            chk_idle_x,
+            tb_y,
+            chk_idle_w,
+            btn_h,
+            1,
+        );
+        let _ = MoveWindow(
+            self.hwnd_chk_moves.get(),
+            chk_moves_x,
+            tb_y,
+            chk_moves_w,
+            btn_h,
+            1,
+        );
+
+        // Row 2: View mode tabs
+        let tab_y = hdr_h + tb_h + self.scale(2);
+        let tab_item_h = tab_h - self.scale(2);
+        let t1_w = self.scale(200);
+        let t2_w = self.scale(264);
+        let t3_w = self.scale(174);
+
+        let mut tx = pad;
+        let _ = MoveWindow(self.hwnd_tab_inputs.get(), tx, tab_y, t1_w, tab_item_h, 1);
+        tx += t1_w + self.scale(4);
+        let _ = MoveWindow(self.hwnd_tab_spikes.get(), tx, tab_y, t2_w, tab_item_h, 1);
+        tx += t2_w + self.scale(4);
+        let _ = MoveWindow(self.hwnd_tab_procs.get(), tx, tab_y, t3_w, tab_item_h, 1);
+
+        // Main ListView & Bottom Detail Inspector Strip
+        let lv_top = hdr_h + tb_h + tab_h + self.scale(2);
+        let insp_bottom_margin = self.scale(8);
+        let insp_top = (h - insp_bottom_margin - insp_h).max(lv_top + self.scale(90));
+        let lv_h = (insp_top - self.scale(6) - lv_top).max(self.scale(80));
+
+        let _ = MoveWindow(self.hwnd_list.get(), pad, lv_top, w - 2 * pad, lv_h, 1);
+        let _ = MoveWindow(
+            self.hwnd_inspector.get(),
+            pad + 1,
+            insp_top + 1,
+            (w - 2 * pad - 2).max(40),
+            (insp_h - 2).max(20),
+            1,
+        );
+    }
+
+    unsafe fn rebuild_listview_columns(&self) {
+        let hwnd_lv = self.hwnd_list.get();
+        if hwnd_lv.is_null() {
+            return;
+        }
+        let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 0, 0);
+        let _ = SendMessageW(hwnd_lv, LVM_DELETEALLITEMS, 0, 0);
+        while SendMessageW(hwnd_lv, LVM_DELETECOLUMN, 0, 0) != 0 {}
+
+        {
+            let mut meta = self.table_meta.borrow_mut();
+            meta.row_highlights.clear();
+            meta.row_ids.clear();
+            meta.row_details.clear();
+            meta.cached_cells.clear();
+            meta.last_sig = ViewSignature::Empty;
+            meta.selected_id = None;
+        }
+
+        let cols: &[(&str, i32, i32)] = match self.active_tab.get() {
+            ViewTab::Inputs => &[
+                ("Czas", 90, LVCFMT_LEFT),
+                ("Idle przed", 74, LVCFMT_RIGHT),
+                ("Zdarzenie", 110, LVCFMT_LEFT),
+                ("Źródło (Dotyk/Program/Mysz)", 168, LVCFMT_LEFT),
+                ("Pozycja / Strefa", 162, LVCFMT_LEFT),
+                ("Cel pod kursorem", 148, LVCFMT_LEFT),
+                ("Szczegóły / Podejrzany proces", 240, LVCFMT_LEFT),
+            ],
+            ViewTab::Spikes => &[
+                ("Czas", 90, LVCFMT_LEFT),
+                ("Idle", 70, LVCFMT_RIGHT),
+                ("Typ", 68, LVCFMT_LEFT),
+                ("Proces (PID)", 156, LVCFMT_LEFT),
+                ("Skok / Wartość", 166, LVCFMT_LEFT),
+                ("Szczegóły / IP", 190, LVCFMT_LEFT),
+                ("Ścieżka pliku .exe", 245, LVCFMT_LEFT),
+            ],
+            ViewTab::Processes => &[
+                ("PID", 66, LVCFMT_LEFT),
+                ("Proces", 145, LVCFMT_LEFT),
+                ("CPU %", 72, LVCFMT_RIGHT),
+                ("Dysk Odczyt", 98, LVCFMT_RIGHT),
+                ("Dysk Zapis", 98, LVCFMT_RIGHT),
+                ("Połączenia", 84, LVCFMT_RIGHT),
+                ("Zdalne IP:Port", 175, LVCFMT_LEFT),
+                ("Ścieżka .exe", 245, LVCFMT_LEFT),
+            ],
+        };
+
+        for (idx, (title, px_w, fmt)) in cols.iter().enumerate() {
+            let mut wide = to_wide(title);
+            let lvc = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                fmt: *fmt,
+                cx: self.scale(*px_w),
+                psz_text: wide.as_mut_ptr(),
+                cch_text_max: wide.len() as i32,
+                i_sub_item: idx as i32,
+                i_image: 0,
+                i_order: idx as i32,
+                cx_min: 40,
+                cx_default: self.scale(*px_w),
+                cx_ideal: self.scale(*px_w),
+            };
+            let _ = SendMessageW(
+                hwnd_lv,
+                LVM_INSERTCOLUMNW,
+                idx,
+                &lvc as *const LVCOLUMNW as isize,
+            );
+        }
+
+        let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 1, 0);
+        let _ = InvalidateRect(hwnd_lv, null(), 0);
+    }
+
+    fn prepare_input_row(ev: &MouseInputEvent) -> PreparedRow {
+        let highlight = match &ev.origin {
+            InputOrigin::TouchScreen { .. } | InputOrigin::Pen { .. } => {
+                RowHighlight::TouchOrBottomIdle
+            }
+            InputOrigin::SoftwareInjected { .. } => RowHighlight::SoftwareInjected,
+            _ if ev.is_bottom_zone && (ev.kind.is_click() || ev.idle_secs_before >= 15) => {
+                RowHighlight::TouchOrBottomIdle
+            }
+            _ if ev.is_bottom_zone => RowHighlight::BottomZone,
+            _ => RowHighlight::Normal,
+        };
+
+        let target_col = if ev.target_window.is_empty() {
+            ev.target_process.clone()
+        } else {
+            format!("{} [{}]", ev.target_process, ev.target_window)
+        };
+
+        let origin_detail = ev.origin.detail_pl();
+        let detail_col = if !ev.foreground_process.is_empty()
+            && ev.foreground_process != ev.target_process
+        {
+            format!("{} (tło/fg: {})", origin_detail, ev.foreground_process)
+        } else {
+            origin_detail.clone()
+        };
+
+        let full_inspector = format!(
+            "[Zdarzenie #{}] Czas: {} | Idle przed: {} | Typ: {} | Pozycja: ({}, {}) [{}]\r\nŹródło: {} — {} | Cel pod kursorem: {} (\"{}\") | Aktywne okno: {}",
+            ev.id,
+            ev.timestamp_str,
+            format_idle_pl(ev.idle_secs_before),
+            ev.kind.label_pl(),
+            ev.x,
+            ev.y,
+            ev.screen_zone,
+            ev.origin.short_label_pl(),
+            origin_detail,
+            ev.target_process,
+            ev.target_window,
+            ev.foreground_process
+        );
+
+        PreparedRow {
+            entity_id: ev.id,
+            highlight,
+            cells: vec![
+                ev.timestamp_str.clone(),
+                format_idle_short(ev.idle_secs_before),
+                ev.kind.label_pl().to_string(),
+                ev.origin.short_label_pl().to_string(),
+                format!("({}, {}) • {}", ev.x, ev.y, ev.screen_zone),
+                target_col,
+                detail_col,
+            ],
+            detail_text: full_inspector,
+        }
+    }
+
+    fn prepare_spike_row(sp: &SpikeEvent) -> PreparedRow {
+        let highlight = match sp.kind {
+            SpikeKind::Cpu => RowHighlight::SpikeCpu,
+            SpikeKind::Disk => RowHighlight::SpikeDisk,
+            SpikeKind::Network => RowHighlight::SpikeNet,
+        };
+
+        let full_inspector = format!(
+            "[Skok #{}] Czas: {} | Idle: {} | Typ: {} | Proces: {} (PID {}) | Wartość: {}\r\nSzczegóły / Sieć: {} | Pełna ścieżka pliku .exe: {}",
+            sp.id,
+            sp.timestamp_str,
+            format_idle_pl(sp.idle_secs),
+            sp.kind.label_pl(),
+            sp.process_name,
+            sp.pid,
+            sp.value_summary,
+            sp.details,
+            if sp.exe_path.is_empty() { "(brak dostępu / proces systemowy)" } else { &sp.exe_path }
+        );
+
+        PreparedRow {
+            entity_id: sp.id,
+            highlight,
+            cells: vec![
+                sp.timestamp_str.clone(),
+                format_idle_short(sp.idle_secs),
+                sp.kind.label_pl().to_string(),
+                format!("{} ({})", sp.process_name, sp.pid),
+                sp.value_summary.clone(),
+                sp.details.clone(),
+                sp.exe_path.clone(),
+            ],
+            detail_text: full_inspector,
+        }
+    }
+
+    fn prepare_process_row(p: &ProcessSnap) -> PreparedRow {
+        let is_hot = p.cpu_pct >= 3.0
+            || p.disk_read_bps.saturating_add(p.disk_write_bps) >= 256 * 1024
+            || p.net_conns > 0;
+        let highlight = if is_hot {
+            RowHighlight::ProcessHot
+        } else {
+            RowHighlight::Normal
+        };
+
+        let remote = if p.remote_endpoints.is_empty() {
+            "—".to_string()
+        } else {
+            p.remote_endpoints.clone()
+        };
+
+        let full_inspector = format!(
+            "Proces: {} (PID {}) | CPU: {:.1}% | Dysk Odczyt: {} | Dysk Zapis: {} | Połączenia: {}\r\nZdalne IP:Port: {} | Pełna ścieżka .exe: {}",
+            p.name,
+            p.pid,
+            p.cpu_pct,
+            format_bytes_per_sec(p.disk_read_bps),
+            format_bytes_per_sec(p.disk_write_bps),
+            p.net_conns,
+            remote,
+            if p.exe_path.is_empty() { "(proces systemowy / brak ścieżki)" } else { &p.exe_path }
+        );
+
+        PreparedRow {
+            entity_id: p.pid as u64,
+            highlight,
+            cells: vec![
+                p.pid.to_string(),
+                p.name.clone(),
+                format!("{:.1}%", p.cpu_pct),
+                format_bytes_per_sec(p.disk_read_bps),
+                format_bytes_per_sec(p.disk_write_bps),
+                p.net_conns.to_string(),
+                remote,
+                p.exe_path.clone(),
+            ],
+            detail_text: full_inspector,
+        }
+    }
+
+    unsafe fn refresh_ui(&self, force_table: bool) {
+        let now_ms = get_tick_ms();
+        let paused = self.ctx.paused.load(Ordering::Relaxed);
+        let idle_secs = self.ctx.current_idle_secs(now_ms);
+        let tab = self.active_tab.get();
+        let tick_num = self.timer_ticks.get();
+        let last_sig = self.table_meta.borrow().last_sig;
+
+        let (prev_paused, prev_counts, prev_filters) = {
+            let prev = self.header_snap.borrow();
+            (
+                prev.paused,
+                (prev.inputs_count, prev.spikes_count, prev.procs_count),
+                (
+                    prev.only_idle_filter,
+                    prev.idle_threshold_secs,
+                    prev.log_mouse_moves,
+                ),
+            )
+        };
+
+        let (new_snap, maybe_rows) = {
+            let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            let only_idle = st.config.only_idle_filter;
+            let idle_thresh = st.config.idle_threshold_secs;
+            let log_moves = st.config.log_mouse_moves;
+
+            let inputs_matching = st
+                .inputs
+                .iter()
+                .filter(|e| {
+                    (!only_idle || e.idle_secs_before >= idle_thresh)
+                        && (log_moves
+                            || e.kind != InputEventKind::MouseMove
+                            || e.idle_secs_before >= 5)
+                })
+                .count();
+            let spikes_matching = st
+                .spikes
+                .iter()
+                .filter(|s| !only_idle || s.idle_secs >= idle_thresh)
+                .count();
+            let procs_count = st.top_processes.len();
+
+            let snap = HeaderSnapshot {
+                paused,
+                idle_secs,
+                sysmon_alive: st.sysmon_alive,
+                inputmon_alive: st.inputmon_alive,
+                touch_clicks_count: st.touch_clicks_count,
+                injected_clicks_count: st.injected_clicks_count,
+                hardware_mouse_clicks_count: st.hardware_mouse_clicks_count,
+                bottom_screen_events_count: st.bottom_screen_events_count,
+                only_idle_filter: only_idle,
+                idle_threshold_secs: idle_thresh,
+                log_mouse_moves: log_moves,
+                total_cpu_pct: st.summary.total_cpu_pct,
+                total_disk_read_bps: st.summary.total_disk_read_bps,
+                total_disk_write_bps: st.summary.total_disk_write_bps,
+                total_net_rx_bps: st.summary.total_net_rx_bps,
+                total_net_tx_bps: st.summary.total_net_tx_bps,
+                cpu_history: st.summary.cpu_history.iter().copied().collect(),
+                disk_history: st.summary.disk_history.iter().copied().collect(),
+                net_history: st.summary.net_history.iter().copied().collect(),
+                inputs_count: inputs_matching,
+                spikes_count: spikes_matching,
+                procs_count,
+            };
+
+            let new_sig = match tab {
+                ViewTab::Inputs => ViewSignature::Inputs {
+                    total_len: st.inputs.len(),
+                    newest_id: st.inputs.front().map(|e| e.id).unwrap_or(0),
+                    oldest_id: st.inputs.back().map(|e| e.id).unwrap_or(0),
+                    only_idle,
+                    log_moves,
+                },
+                ViewTab::Spikes => ViewSignature::Spikes {
+                    total_len: st.spikes.len(),
+                    newest_id: st.spikes.front().map(|e| e.id).unwrap_or(0),
+                    oldest_id: st.spikes.back().map(|e| e.id).unwrap_or(0),
+                    only_idle,
+                },
+                ViewTab::Processes => {
+                    let bucket = match last_sig {
+                        ViewSignature::Processes { sec_bucket } if !force_table && tick_num % 2 != 0 => {
+                            sec_bucket
+                        }
+                        _ => tick_num / 2 + 1,
+                    };
+                    ViewSignature::Processes { sec_bucket: bucket }
+                }
+            };
+
+            let rows = if force_table || new_sig != last_sig {
+                let built: Vec<PreparedRow> = match tab {
+                    ViewTab::Inputs => st
+                        .inputs
+                        .iter()
+                        .filter(|e| {
+                            (!only_idle || e.idle_secs_before >= idle_thresh)
+                                && (log_moves
+                                    || e.kind != InputEventKind::MouseMove
+                                    || e.idle_secs_before >= 5)
+                        })
+                        .take(MAX_DISPLAY_ROWS)
+                        .map(Self::prepare_input_row)
+                        .collect(),
+                    ViewTab::Spikes => st
+                        .spikes
+                        .iter()
+                        .filter(|s| !only_idle || s.idle_secs >= idle_thresh)
+                        .take(MAX_DISPLAY_ROWS)
+                        .map(Self::prepare_spike_row)
+                        .collect(),
+                    ViewTab::Processes => st
+                        .top_processes
+                        .iter()
+                        .take(MAX_DISPLAY_ROWS)
+                        .map(Self::prepare_process_row)
+                        .collect(),
+                };
+                Some((new_sig, built))
+            } else {
+                None
+            };
+
+            (snap, rows)
+        };
+
+        let new_counts = (
+            new_snap.inputs_count,
+            new_snap.spikes_count,
+            new_snap.procs_count,
+        );
+        let new_filters = (
+            new_snap.only_idle_filter,
+            new_snap.idle_threshold_secs,
+            new_snap.log_mouse_moves,
+        );
+        *self.header_snap.borrow_mut() = new_snap;
+
+        // Invalidate only the top dashboard header
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_null() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let hdr_rc = RECT {
+                left: 0,
+                top: 0,
+                right: rc.right,
+                bottom: self.header_height(),
+            };
+            let _ = InvalidateRect(hwnd, &hdr_rc, 0);
+        }
+
+        if force_table || paused != prev_paused {
+            let _ = InvalidateRect(self.hwnd_btn_pause.get(), null(), 0);
+        }
+        if force_table || new_filters != prev_filters {
+            let _ = InvalidateRect(self.hwnd_chk_idle.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_chk_moves.get(), null(), 0);
+        }
+        if force_table || new_counts != prev_counts {
+            let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+        }
+
+        if let Some((sig, rows)) = maybe_rows {
+            self.apply_listview_rows(sig, rows);
+        }
+    }
+
+    unsafe fn apply_listview_rows(&self, new_sig: ViewSignature, rows: Vec<PreparedRow>) {
+        let hwnd_lv = self.hwnd_list.get();
+        if hwnd_lv.is_null() {
+            return;
+        }
+
+        let (old_cells, selected_id) = {
+            let mut meta = self.table_meta.borrow_mut();
+            let old = std::mem::take(&mut meta.cached_cells);
+            meta.row_highlights = rows.iter().map(|r| r.highlight).collect();
+            meta.row_ids = rows.iter().map(|r| r.entity_id).collect();
+            meta.row_details = rows.iter().map(|r| r.detail_text.clone()).collect();
+            meta.last_sig = new_sig;
+            (old, meta.selected_id)
+        };
+
+        let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 0, 0);
+
+        let old_len = old_cells.len();
+        let new_len = rows.len();
+
+        if new_len < old_len {
+            for idx in (new_len..old_len).rev() {
+                let _ = SendMessageW(hwnd_lv, LVM_DELETEITEM, idx, 0);
+            }
+        }
+
+        let mut new_cached_cells = Vec::with_capacity(new_len);
+        let mut matched_sel_row: Option<(usize, String)> = None;
+
+        for (row_idx, row) in rows.into_iter().enumerate() {
+            if Some(row.entity_id) == selected_id {
+                matched_sel_row = Some((row_idx, row.detail_text));
+            }
+
+            if row_idx >= old_len {
+                let first_text = row.cells.first().map(|s| s.as_str()).unwrap_or("");
+                let mut wide0 = to_wide(first_text);
+                let lvi = LVITEMW {
+                    mask: LVIF_TEXT,
+                    i_item: row_idx as i32,
+                    i_sub_item: 0,
+                    state: 0,
+                    state_mask: 0,
+                    psz_text: wide0.as_mut_ptr(),
+                    cch_text_max: wide0.len() as i32,
+                    i_image: 0,
+                    l_param: 0,
+                    i_indent: 0,
+                    i_group_id: 0,
+                    c_columns: 0,
+                    pu_columns: null_mut(),
+                    pi_col_fmt: null_mut(),
+                    i_group: 0,
+                };
+                let _ = SendMessageW(
+                    hwnd_lv,
+                    LVM_INSERTITEMW,
+                    0,
+                    &lvi as *const LVITEMW as isize,
+                );
+
+                for (col_idx, cell_str) in row.cells.iter().enumerate().skip(1) {
+                    self.set_listview_cell_text(hwnd_lv, row_idx, col_idx, cell_str);
+                }
+            } else {
+                let prev_row = &old_cells[row_idx];
+                for (col_idx, cell_str) in row.cells.iter().enumerate() {
+                    if prev_row.get(col_idx).map(|s| s.as_str()) != Some(cell_str.as_str()) {
+                        self.set_listview_cell_text(hwnd_lv, row_idx, col_idx, cell_str);
+                    }
+                }
+            }
+
+            new_cached_cells.push(row.cells);
+        }
+
+        self.table_meta.borrow_mut().cached_cells = new_cached_cells;
+
+        if let Some((sel_idx, detail)) = matched_sel_row {
+            for idx in 0..new_len {
+                let want_state = if idx == sel_idx { LVIS_SELECTED } else { 0 };
+                let lvi = LVITEMW {
+                    mask: LVIF_STATE,
+                    i_item: idx as i32,
+                    i_sub_item: 0,
+                    state: want_state,
+                    state_mask: LVIS_SELECTED,
+                    psz_text: null_mut(),
+                    cch_text_max: 0,
+                    i_image: 0,
+                    l_param: 0,
+                    i_indent: 0,
+                    i_group_id: 0,
+                    c_columns: 0,
+                    pu_columns: null_mut(),
+                    pi_col_fmt: null_mut(),
+                    i_group: 0,
+                };
+                let _ = SendMessageW(
+                    hwnd_lv,
+                    LVM_SETITEMSTATE,
+                    idx,
+                    &lvi as *const LVITEMW as isize,
+                );
+            }
+            if GetFocus() != self.hwnd_inspector.get() {
+                self.set_inspector_text(&detail);
+            }
+        }
+
+        let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 1, 0);
+        let _ = InvalidateRect(hwnd_lv, null(), 0);
+    }
+
+    unsafe fn set_listview_cell_text(&self, hwnd_lv: HWND, row: usize, col: usize, text: &str) {
+        let mut wide = to_wide(text);
+        let lvi = LVITEMW {
+            mask: LVIF_TEXT,
+            i_item: row as i32,
+            i_sub_item: col as i32,
+            state: 0,
+            state_mask: 0,
+            psz_text: wide.as_mut_ptr(),
+            cch_text_max: wide.len() as i32,
+            i_image: 0,
+            l_param: 0,
+            i_indent: 0,
+            i_group_id: 0,
+            c_columns: 0,
+            pu_columns: null_mut(),
+            pi_col_fmt: null_mut(),
+            i_group: 0,
+        };
+        let _ = SendMessageW(
+            hwnd_lv,
+            LVM_SETITEMTEXTW,
+            row,
+            &lvi as *const LVITEMW as isize,
+        );
+    }
+
+    unsafe fn on_paint(&self, hwnd: HWND) {
+        let mut ps = PAINTSTRUCT {
+            hdc: null_mut(),
+            f_erase: 0,
+            rc_paint: RECT::default(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0; 32],
+        };
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc.is_null() {
+            return;
+        }
+
+        let mut client_rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client_rc);
+        let w = (client_rc.right - client_rc.left).max(1);
+        let h = (client_rc.bottom - client_rc.top).max(1);
+        let hdr_h = self.header_height();
+
+        // Double-buffer top dashboard header
+        let mem_dc = CreateCompatibleDC(hdc);
+        let mem_bmp = CreateCompatibleBitmap(hdc, w, hdr_h);
+        if !mem_dc.is_null() && !mem_bmp.is_null() {
+            let old_bmp = SelectObject(mem_dc, mem_bmp);
+            self.paint_dashboard_header(mem_dc, w, hdr_h);
+            let _ = BitBlt(hdc, 0, 0, w, hdr_h, mem_dc, 0, 0, SRCCOPY);
+            let _ = SelectObject(mem_dc, old_bmp);
+        }
+        if !mem_bmp.is_null() {
+            let _ = DeleteObject(mem_bmp);
+        }
+        if !mem_dc.is_null() {
+            let _ = DeleteDC(mem_dc);
+        }
+
+        // Paint dark background for toolbar/tabs/inspector margins (WS_CLIPCHILDREN protects child controls)
+        if ps.rc_paint.bottom > hdr_h {
+            let lower_rc = RECT {
+                left: 0,
+                top: hdr_h,
+                right: w,
+                bottom: h,
+            };
+            let _ = FillRect(hdc, &lower_rc, self.gdi.br_bg_main);
+
+            // Subtle divider line under tabs strip & crisp 1px border around bottom Detail Inspector
+            let pad = self.scale(10);
+            let insp_h = self.inspector_height();
+            let lv_top = hdr_h + self.toolbar_height() + self.tab_row_height() + self.scale(2);
+            let insp_top = (h - self.scale(8) - insp_h).max(lv_top + self.scale(90));
+            let insp_border_rc = RECT {
+                left: pad,
+                top: insp_top,
+                right: w - pad,
+                bottom: insp_top + insp_h,
+            };
+            let _ = FrameRect(hdc, &insp_border_rc, self.gdi.br_border);
+        }
+
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn paint_dashboard_header(&self, hdc: HDC, w: i32, hdr_h: i32) {
+        let snap = self.header_snap.borrow().clone();
+        let full_rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: hdr_h,
+        };
+        let _ = FillRect(hdc, &full_rc, self.gdi.br_bg_main);
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        let pad = self.scale(10);
+
+        // 1. Live Idle & Verdict Banner Card
+        let banner_rc = RECT {
+            left: pad,
+            top: self.scale(6),
+            right: w - pad,
+            bottom: self.scale(72),
+        };
+        let _ = FillRect(hdc, &banner_rc, self.gdi.br_bg_card);
+        let _ = FrameRect(hdc, &banner_rc, self.gdi.br_border);
+
+        let accent_br = if snap.paused {
+            self.gdi.br_accent_amber
+        } else if snap.touch_clicks_count > 0 {
+            self.gdi.br_accent_red
+        } else if snap.injected_clicks_count > 0 {
+            self.gdi.br_accent_purple
+        } else if snap.bottom_screen_events_count > 0 {
+            self.gdi.br_accent_amber
+        } else {
+            self.gdi.br_accent_green
+        };
+        let stripe_rc = RECT {
+            left: banner_rc.left,
+            top: banner_rc.top,
+            right: banner_rc.left + self.scale(4),
+            bottom: banner_rc.bottom,
+        };
+        let _ = FillRect(hdc, &stripe_rc, accent_br);
+
+        let inner_left = banner_rc.left + self.scale(12);
+        let inner_right = banner_rc.right - self.scale(10);
+
+        // Banner Row 1: State + Idle duration + Sensor health
+        let row1_top = banner_rc.top + self.scale(4);
+        let row1_bottom = row1_top + self.scale(19);
+
+        let (state_label, state_clr) = if snap.paused {
+            ("WSTRZYMANO (PAUZA)", CLR_ACCENT_AMBER_TEXT)
+        } else {
+            ("MONITOROWANIE AKTYWNE", CLR_ACCENT_GREEN)
+        };
+        let mut x_cursor = inner_left;
+        x_cursor = self.draw_text_segment(
+            hdc,
+            self.gdi.font_banner,
+            state_clr,
+            x_cursor,
+            row1_top,
+            row1_bottom,
+            inner_right,
+            state_label,
+        );
+        x_cursor += self.scale(18);
+
+        let idle_str = format!("Czas bezczynności: {}", format_idle_pl(snap.idle_secs));
+        let _ = self.draw_text_segment(
+            hdc,
+            self.gdi.font_banner,
+            CLR_ACCENT_CYAN_TEXT,
+            x_cursor,
+            row1_top,
+            row1_bottom,
+            inner_right,
+            &idle_str,
+        );
+
+        let sensors_str = format!(
+            "SysMon: {} • InputMon: {}",
+            if snap.sysmon_alive { "OK" } else { "init" },
+            if snap.inputmon_alive { "OK" } else { "init" }
+        );
+        let mut sensor_rc = RECT {
+            left: inner_left + self.scale(380),
+            top: row1_top,
+            right: inner_right,
+            bottom: row1_bottom,
+        };
+        if sensor_rc.right > sensor_rc.left {
+            let _ = SelectObject(hdc, self.gdi.font_ui);
+            let _ = SetTextColor(hdc, CLR_TEXT_SECONDARY);
+            let wide = to_wide(&sensors_str);
+            let _ = DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                -1,
+                &mut sensor_rc,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        // Banner Row 2: Diagnoza kliknięć counters
+        let row2_top = row1_bottom + self.scale(1);
+        let row2_bottom = row2_top + self.scale(18);
+        let mut x2 = inner_left;
+
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_bold,
+            CLR_TEXT_SECONDARY,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            "Diagnoza kliknięć:  ",
+        );
+
+        let touch_txt = format!("Dotyk (Ekran): {}", snap.touch_clicks_count);
+        let touch_clr = if snap.touch_clicks_count > 0 {
+            CLR_ACCENT_RED_TEXT
+        } else {
+            CLR_TEXT_PRIMARY
+        };
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_bold,
+            touch_clr,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            &touch_txt,
+        );
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_ui,
+            CLR_TEXT_DIM,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            "   |   ",
+        );
+
+        let inj_txt = format!("Program (SendInput): {}", snap.injected_clicks_count);
+        let inj_clr = if snap.injected_clicks_count > 0 {
+            CLR_ACCENT_PURPLE_TEXT
+        } else {
+            CLR_TEXT_PRIMARY
+        };
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_bold,
+            inj_clr,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            &inj_txt,
+        );
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_ui,
+            CLR_TEXT_DIM,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            "   |   ",
+        );
+
+        let hid_txt = format!("Mysz HID: {}", snap.hardware_mouse_clicks_count);
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_ui,
+            CLR_TEXT_PRIMARY,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            &hid_txt,
+        );
+        x2 = self.draw_text_segment(
+            hdc,
+            self.gdi.font_ui,
+            CLR_TEXT_DIM,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            "   |   ",
+        );
+
+        let bot_txt = format!("Dół ekranu: {}", snap.bottom_screen_events_count);
+        let bot_clr = if snap.bottom_screen_events_count > 0 {
+            CLR_ACCENT_ORANGE
+        } else {
+            CLR_TEXT_PRIMARY
+        };
+        let _ = self.draw_text_segment(
+            hdc,
+            self.gdi.font_bold,
+            bot_clr,
+            x2,
+            row2_top,
+            row2_bottom,
+            inner_right,
+            &bot_txt,
+        );
+
+        // Banner Row 3: Dynamic Polish diagnostic hint
+        let row3_top = row2_bottom + self.scale(1);
+        let row3_bottom = banner_rc.bottom - self.scale(3);
+        let (verdict_txt, verdict_clr) = diagnostic_verdict_pl(
+            snap.touch_clicks_count,
+            snap.injected_clicks_count,
+            snap.bottom_screen_events_count,
+            snap.spikes_count,
+        );
+        let mut verdict_rc = RECT {
+            left: inner_left,
+            top: row3_top,
+            right: inner_right,
+            bottom: row3_bottom,
+        };
+        let _ = SelectObject(hdc, self.gdi.font_bold);
+        let _ = SetTextColor(hdc, verdict_clr);
+        let wide_verdict = to_wide(verdict_txt);
+        let _ = DrawTextW(
+            hdc,
+            wide_verdict.as_ptr(),
+            -1,
+            &mut verdict_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
+        // 2. Three Live Mini-Sparkline Cards (CPU %, Dysk R+W/s, Sieć DL+UL/s)
+        let cards_top = self.scale(76);
+        let cards_bottom = hdr_h - self.scale(4);
+        let card_gap = self.scale(8);
+        let avail_w = (w - 2 * pad - 2 * card_gap).max(120);
+        let c1_w = avail_w / 3;
+        let c2_w = avail_w / 3;
+        let c3_w = avail_w - c1_w - c2_w;
+
+        let rc_cpu = RECT {
+            left: pad,
+            top: cards_top,
+            right: pad + c1_w,
+            bottom: cards_bottom,
+        };
+        let rc_disk = RECT {
+            left: rc_cpu.right + card_gap,
+            top: cards_top,
+            right: rc_cpu.right + card_gap + c2_w,
+            bottom: cards_bottom,
+        };
+        let rc_net = RECT {
+            left: rc_disk.right + card_gap,
+            top: cards_top,
+            right: rc_disk.right + card_gap + c3_w,
+            bottom: cards_bottom,
+        };
+
+        let cpu_val_str = format!("{:.1}%", snap.total_cpu_pct);
+        let cpu_norm: Vec<f32> = snap
+            .cpu_history
+            .iter()
+            .map(|v| (*v / 100.0).clamp(0.0, 1.0))
+            .collect();
+        self.paint_sparkline_card(
+            hdc,
+            rc_cpu,
+            "CPU %",
+            &cpu_val_str,
+            if snap.total_cpu_pct >= 50.0 {
+                CLR_ACCENT_RED_TEXT
+            } else {
+                CLR_SPARK_CPU_LINE
+            },
+            &cpu_norm,
+            self.gdi.br_spark_cpu_fill,
+            self.gdi.pen_spark_cpu,
+        );
+
+        let disk_total = snap
+            .total_disk_read_bps
+            .saturating_add(snap.total_disk_write_bps);
+        let disk_val_str = format_bytes_per_sec(disk_total);
+        let disk_max = snap
+            .disk_history
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(512 * 1024) as f32;
+        let disk_norm: Vec<f32> = snap
+            .disk_history
+            .iter()
+            .map(|v| ((*v as f32) / disk_max).clamp(0.0, 1.0))
+            .collect();
+        self.paint_sparkline_card(
+            hdc,
+            rc_disk,
+            "Dysk R+W/s",
+            &disk_val_str,
+            CLR_SPARK_DISK_LINE,
+            &disk_norm,
+            self.gdi.br_spark_disk_fill,
+            self.gdi.pen_spark_disk,
+        );
+
+        let net_total = snap
+            .total_net_rx_bps
+            .saturating_add(snap.total_net_tx_bps);
+        let net_val_str = format_bytes_per_sec(net_total);
+        let net_max = snap
+            .net_history
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(64 * 1024) as f32;
+        let net_norm: Vec<f32> = snap
+            .net_history
+            .iter()
+            .map(|v| ((*v as f32) / net_max).clamp(0.0, 1.0))
+            .collect();
+        self.paint_sparkline_card(
+            hdc,
+            rc_net,
+            "Sieć DL+UL/s",
+            &net_val_str,
+            CLR_SPARK_NET_LINE,
+            &net_norm,
+            self.gdi.br_spark_net_fill,
+            self.gdi.pen_spark_net,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_text_segment(
+        &self,
+        hdc: HDC,
+        font: HFONT,
+        color: u32,
+        x: i32,
+        top: i32,
+        bottom: i32,
+        max_right: i32,
+        text: &str,
+    ) -> i32 {
+        if x >= max_right {
+            return x;
+        }
+        let _ = SelectObject(hdc, font);
+        let _ = SetTextColor(hdc, color);
+        let wide = to_wide(text);
+
+        let mut calc_rc = RECT {
+            left: x,
+            top,
+            right: max_right,
+            bottom,
+        };
+        let _ = DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            -1,
+            &mut calc_rc,
+            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+        let seg_w = (calc_rc.right - calc_rc.left).max(0);
+        let mut draw_rc = RECT {
+            left: x,
+            top,
+            right: (x + seg_w).min(max_right),
+            bottom,
+        };
+        let _ = DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            -1,
+            &mut draw_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        draw_rc.right
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_sparkline_card(
+        &self,
+        hdc: HDC,
+        rc: RECT,
+        label: &str,
+        live_value: &str,
+        value_color: u32,
+        samples: &[f32],
+        fill_brush: HBRUSH,
+        line_pen: HPEN,
+    ) {
+        let _ = FillRect(hdc, &rc, self.gdi.br_bg_card);
+        let _ = FrameRect(hdc, &rc, self.gdi.br_border);
+
+        let pad_x = self.scale(8);
+        let title_top = rc.top + self.scale(3);
+        let title_bottom = title_top + self.scale(17);
+
+        let mut lbl_rc = RECT {
+            left: rc.left + pad_x,
+            top: title_top,
+            right: rc.right - pad_x,
+            bottom: title_bottom,
+        };
+        let _ = SelectObject(hdc, self.gdi.font_bold);
+        let _ = SetTextColor(hdc, CLR_TEXT_SECONDARY);
+        let wide_lbl = to_wide(label);
+        let _ = DrawTextW(
+            hdc,
+            wide_lbl.as_ptr(),
+            -1,
+            &mut lbl_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let mut val_rc = lbl_rc;
+        let _ = SelectObject(hdc, self.gdi.font_banner);
+        let _ = SetTextColor(hdc, value_color);
+        let wide_val = to_wide(live_value);
+        let _ = DrawTextW(
+            hdc,
+            wide_val.as_ptr(),
+            -1,
+            &mut val_rc,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let plot_left = rc.left + pad_x;
+        let plot_right = (rc.right - pad_x).max(plot_left + 8);
+        let plot_top = title_bottom + self.scale(3);
+        let plot_bottom = (rc.bottom - self.scale(5)).max(plot_top + 6);
+        let plot_w = plot_right - plot_left;
+        let plot_h = plot_bottom - plot_top;
+
+        // Midline & baseline grid
+        let old_pen = SelectObject(hdc, self.gdi.pen_spark_grid);
+        let mid_y = plot_top + plot_h / 2;
+        let _ = MoveToEx(hdc, plot_left, mid_y, null_mut());
+        let _ = LineTo(hdc, plot_right, mid_y);
+        let _ = MoveToEx(hdc, plot_left, plot_bottom, null_mut());
+        let _ = LineTo(hdc, plot_right, plot_bottom);
+
+        // Build smooth window of points (minimum 30 slots padded on left so short runs render cleanly)
+        let slots = samples.len().clamp(30, HISTORY_LEN);
+        let pad_zeros = slots.saturating_sub(samples.len());
+        let mut curve_pts: Vec<POINT> = Vec::with_capacity(slots);
+        let denom = (slots.saturating_sub(1)).max(1) as i32;
+
+        for i in 0..slots {
+            let val = if i < pad_zeros {
+                0.0
+            } else {
+                samples[i - pad_zeros].clamp(0.0, 1.0)
+            };
+            let px = plot_left + ((i as i32) * plot_w) / denom;
+            let py = plot_bottom - ((val * (plot_h as f32)).round() as i32).clamp(0, plot_h);
+            curve_pts.push(POINT { x: px, y: py });
+        }
+
+        if curve_pts.len() >= 2 {
+            // Filled polygon under sparkline curve
+            let mut poly_pts: Vec<POINT> = Vec::with_capacity(curve_pts.len() + 2);
+            poly_pts.push(POINT {
+                x: plot_left,
+                y: plot_bottom,
+            });
+            poly_pts.extend_from_slice(&curve_pts);
+            poly_pts.push(POINT {
+                x: plot_right,
+                y: plot_bottom,
+            });
+
+            let null_pen = GetStockObject(NULL_PEN);
+            let _ = SelectObject(hdc, null_pen);
+            let old_br = SelectObject(hdc, fill_brush);
+            let _ = Polygon(hdc, poly_pts.as_ptr(), poly_pts.len() as i32);
+            let _ = SelectObject(hdc, old_br);
+
+            // Crisp top signal polyline
+            let _ = SelectObject(hdc, line_pen);
+            let _ = Polyline(hdc, curve_pts.as_ptr(), curve_pts.len() as i32);
+        }
+
+        let _ = SelectObject(hdc, old_pen);
+    }
+
+    unsafe fn on_draw_item(&self, dis: &DRAWITEMSTRUCT) -> LRESULT {
+        let hdc = dis.hdc;
+        let rc = dis.rc_item;
+        let id = dis.ctl_id as usize;
+        let pressed = (dis.item_state & ODS_SELECTED) != 0;
+        let snap = self.header_snap.borrow().clone();
+
+        let _ = SetBkMode(hdc, TRANSPARENT);
+
+        match id {
+            IDC_BTN_ARM | IDC_BTN_PAUSE | IDC_BTN_SAVE => {
+                let (label, bg_br, border_br, text_clr) = match id {
+                    IDC_BTN_ARM => (
+                        "Uzbrój / Wyczyść",
+                        if pressed {
+                            self.gdi.br_bg_btn_pressed
+                        } else {
+                            self.gdi.br_bg_btn_arm
+                        },
+                        self.gdi.br_accent_green,
+                        CLR_TEXT_PRIMARY,
+                    ),
+                    IDC_BTN_PAUSE => {
+                        if snap.paused {
+                            (
+                                "Wznów (PAUZA)",
+                                if pressed {
+                                    self.gdi.br_bg_btn_pressed
+                                } else {
+                                    self.gdi.br_bg_btn_paused
+                                },
+                                self.gdi.br_accent_amber,
+                                CLR_ACCENT_AMBER_TEXT,
+                            )
+                        } else {
+                            (
+                                "Pauza / Wznów",
+                                if pressed {
+                                    self.gdi.br_bg_btn_pressed
+                                } else {
+                                    self.gdi.br_bg_btn
+                                },
+                                self.gdi.br_border_light,
+                                CLR_TEXT_PRIMARY,
+                            )
+                        }
+                    }
+                    _ => (
+                        "Zapisz raport .txt",
+                        if pressed {
+                            self.gdi.br_bg_btn_pressed
+                        } else {
+                            self.gdi.br_bg_btn
+                        },
+                        self.gdi.br_border_light,
+                        CLR_TEXT_PRIMARY,
+                    ),
+                };
+
+                let _ = FillRect(hdc, &rc, bg_br);
+                let _ = FrameRect(hdc, &rc, border_br);
+                let _ = SelectObject(hdc, self.gdi.font_bold);
+                let _ = SetTextColor(hdc, text_clr);
+                let wide = to_wide(label);
+                let mut text_rc = rc;
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                1
+            }
+
+            IDC_CHK_IDLE | IDC_CHK_MOVES => {
+                let (checked, label) = if id == IDC_CHK_IDLE {
+                    (
+                        snap.only_idle_filter,
+                        format!("Tylko w Idle (>= {}s)", snap.idle_threshold_secs),
+                    )
+                } else {
+                    (snap.log_mouse_moves, "Loguj ruchy myszy".to_string())
+                };
+
+                let _ = FillRect(hdc, &rc, self.gdi.br_bg_main);
+                let box_sz = self.scale(15);
+                let box_top = rc.top + ((rc.bottom - rc.top) - box_sz) / 2;
+                let box_rc = RECT {
+                    left: rc.left + self.scale(4),
+                    top: box_top,
+                    right: rc.left + self.scale(4) + box_sz,
+                    bottom: box_top + box_sz,
+                };
+
+                if checked {
+                    let _ = FillRect(hdc, &box_rc, self.gdi.br_accent_blue);
+                    let _ = FrameRect(hdc, &box_rc, self.gdi.br_accent_blue);
+                    // Draw crisp white checkmark inside box_rc
+                    let old_pen = SelectObject(hdc, self.gdi.pen_check_white);
+                    let pts = [
+                        POINT {
+                            x: box_rc.left + self.scale(3),
+                            y: box_rc.top + box_sz / 2,
+                        },
+                        POINT {
+                            x: box_rc.left + box_sz * 2 / 5,
+                            y: box_rc.bottom - self.scale(4),
+                        },
+                        POINT {
+                            x: box_rc.right - self.scale(3),
+                            y: box_rc.top + self.scale(3),
+                        },
+                    ];
+                    let _ = Polyline(hdc, pts.as_ptr(), 3);
+                    let _ = SelectObject(hdc, old_pen);
+                } else {
+                    let _ = FillRect(hdc, &box_rc, self.gdi.br_bg_card);
+                    let _ = FrameRect(hdc, &box_rc, self.gdi.br_border_light);
+                }
+
+                let mut text_rc = RECT {
+                    left: box_rc.right + self.scale(7),
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                };
+                let _ = SelectObject(
+                    hdc,
+                    if checked {
+                        self.gdi.font_bold
+                    } else {
+                        self.gdi.font_ui
+                    },
+                );
+                let _ = SetTextColor(
+                    hdc,
+                    if checked {
+                        CLR_TEXT_PRIMARY
+                    } else {
+                        CLR_TEXT_SECONDARY
+                    },
+                );
+                let wide = to_wide(&label);
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                1
+            }
+
+            IDC_TAB_INPUTS | IDC_TAB_SPIKES | IDC_TAB_PROCS => {
+                let (tab_kind, title) = match id {
+                    IDC_TAB_INPUTS => (
+                        ViewTab::Inputs,
+                        format!("Kliknięcia i Mysz ({})", snap.inputs_count),
+                    ),
+                    IDC_TAB_SPIKES => (
+                        ViewTab::Spikes,
+                        format!("Nagłe Skoki: CPU / Dysk / Sieć ({})", snap.spikes_count),
+                    ),
+                    _ => (
+                        ViewTab::Processes,
+                        format!("Procesy na żywo ({})", snap.procs_count),
+                    ),
+                };
+                let is_active = self.active_tab.get() == tab_kind;
+
+                let bg = if is_active {
+                    self.gdi.br_bg_tab_active
+                } else if pressed {
+                    self.gdi.br_bg_btn_pressed
+                } else {
+                    self.gdi.br_bg_tab_inactive
+                };
+                let _ = FillRect(hdc, &rc, bg);
+                let _ = FrameRect(hdc, &rc, self.gdi.br_border);
+
+                if is_active {
+                    let bar_rc = RECT {
+                        left: rc.left + 1,
+                        top: rc.bottom - self.scale(3),
+                        right: rc.right - 1,
+                        bottom: rc.bottom,
+                    };
+                    let _ = FillRect(hdc, &bar_rc, self.gdi.br_accent_blue);
+                }
+
+                let _ = SelectObject(
+                    hdc,
+                    if is_active {
+                        self.gdi.font_bold
+                    } else {
+                        self.gdi.font_ui
+                    },
+                );
+                let _ = SetTextColor(
+                    hdc,
+                    if is_active {
+                        CLR_TEXT_PRIMARY
+                    } else {
+                        CLR_TEXT_SECONDARY
+                    },
+                );
+                let wide = to_wide(&title);
+                let mut text_rc = rc;
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                1
+            }
+
+            _ => 0,
+        }
+    }
+
+    unsafe fn on_command(&self, id: usize, notify_code: u16) {
+        if notify_code != 0 {
+            return;
+        }
+        match id {
+            IDC_BTN_ARM => {
+                self.ctx.reset_and_arm(get_tick_ms());
+                self.table_meta.borrow_mut().selected_id = None;
+                self.set_inspector_text(
+                    "Liczniki i logi zostały wyczyszczone. Komputer uzbrojony — pozostaw go w bezczynności bez dotykania myszy i ekranu.",
+                );
+                self.refresh_ui(true);
+            }
+            IDC_BTN_PAUSE => {
+                let was_paused = self.ctx.paused.load(Ordering::SeqCst);
+                self.ctx.paused.store(!was_paused, Ordering::SeqCst);
+                self.refresh_ui(true);
+            }
+            IDC_BTN_SAVE => {
+                self.save_report_dialog();
+            }
+            IDC_CHK_IDLE => {
+                {
+                    let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.config.only_idle_filter = !st.config.only_idle_filter;
+                }
+                self.refresh_ui(true);
+            }
+            IDC_CHK_MOVES => {
+                {
+                    let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.config.log_mouse_moves = !st.config.log_mouse_moves;
+                }
+                self.refresh_ui(true);
+            }
+            IDC_TAB_INPUTS => self.switch_tab(ViewTab::Inputs),
+            IDC_TAB_SPIKES => self.switch_tab(ViewTab::Spikes),
+            IDC_TAB_PROCS => self.switch_tab(ViewTab::Processes),
+            _ => {}
+        }
+    }
+
+    unsafe fn switch_tab(&self, tab: ViewTab) {
+        if self.active_tab.get() == tab {
+            return;
+        }
+        self.active_tab.set(tab);
+        self.rebuild_listview_columns();
+        self.refresh_ui(true);
+        let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+    }
+
+    unsafe fn on_listview_notify(&self, l_param: LPARAM) -> LRESULT {
+        let nmhdr = &*(l_param as *const NMHDR);
+        match nmhdr.code {
+            NM_CUSTOMDRAW => {
+                let lvcd = &mut *(l_param as *mut NMLVCUSTOMDRAW);
+                match lvcd.nmcd.dw_draw_stage {
+                    CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW,
+                    CDDS_ITEMPREPAINT => {
+                        let row_idx = lvcd.nmcd.dw_item_spec;
+                        let hl = self
+                            .table_meta
+                            .borrow()
+                            .row_highlights
+                            .get(row_idx)
+                            .copied()
+                            .unwrap_or(RowHighlight::Normal);
+                        let (fg, bg) = hl.colors(row_idx);
+                        lvcd.clr_text = fg;
+                        lvcd.clr_text_bk = bg;
+                        CDRF_NEWFONT
+                    }
+                    _ => CDRF_DODEFAULT,
+                }
+            }
+            LVN_ITEMCHANGED => {
+                let nmlv = &*(l_param as *const NMLISTVIEW);
+                if nmlv.i_item >= 0
+                    && (nmlv.u_changed & LVIF_STATE) != 0
+                    && (nmlv.u_new_state & LVIS_SELECTED) != 0
+                {
+                    let idx = nmlv.i_item as usize;
+                    let detail_opt = {
+                        let mut meta = self.table_meta.borrow_mut();
+                        if let Some(&eid) = meta.row_ids.get(idx) {
+                            meta.selected_id = Some(eid);
+                        }
+                        meta.row_details.get(idx).cloned()
+                    };
+                    if let Some(detail) = detail_opt {
+                        self.set_inspector_text(&detail);
+                    }
+                }
+                0
+            }
+            NM_CLICK => {
+                let nmia = &*(l_param as *const NMITEMACTIVATE);
+                if nmia.i_item >= 0 {
+                    let idx = nmia.i_item as usize;
+                    let detail_opt = {
+                        let mut meta = self.table_meta.borrow_mut();
+                        if let Some(&eid) = meta.row_ids.get(idx) {
+                            meta.selected_id = Some(eid);
+                        }
+                        meta.row_details.get(idx).cloned()
+                    };
+                    if let Some(detail) = detail_opt {
+                        self.set_inspector_text(&detail);
+                    }
+                }
+                0
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe fn on_header_custom_draw(&self, l_param: LPARAM) -> LRESULT {
+        let nmcd = &mut *(l_param as *mut NMCUSTOMDRAW);
+        match nmcd.dw_draw_stage {
+            CDDS_PREPAINT => {
+                let _ = FillRect(nmcd.hdc, &nmcd.rc, self.gdi.br_bg_card);
+                let old_pen = SelectObject(nmcd.hdc, self.gdi.pen_border);
+                let _ = MoveToEx(nmcd.hdc, nmcd.rc.left, nmcd.rc.bottom - 1, null_mut());
+                let _ = LineTo(nmcd.hdc, nmcd.rc.right, nmcd.rc.bottom - 1);
+                let _ = SelectObject(nmcd.hdc, old_pen);
+                CDRF_NOTIFYITEMDRAW
+            }
+            CDDS_ITEMPREPAINT => {
+                let pressed = (nmcd.u_item_state & CDIS_SELECTED) != 0;
+                let bg = if pressed {
+                    self.gdi.br_bg_btn_pressed
+                } else {
+                    self.gdi.br_bg_card
+                };
+                let _ = FillRect(nmcd.hdc, &nmcd.rc, bg);
+
+                let old_pen = SelectObject(nmcd.hdc, self.gdi.pen_border);
+                let _ = MoveToEx(nmcd.hdc, nmcd.rc.right - 1, nmcd.rc.top + 3, null_mut());
+                let _ = LineTo(nmcd.hdc, nmcd.rc.right - 1, nmcd.rc.bottom - 3);
+                let _ = MoveToEx(nmcd.hdc, nmcd.rc.left, nmcd.rc.bottom - 1, null_mut());
+                let _ = LineTo(nmcd.hdc, nmcd.rc.right, nmcd.rc.bottom - 1);
+                let _ = SelectObject(nmcd.hdc, old_pen);
+
+                let mut buf = [0u16; 128];
+                let mut hdi = HDITEMW {
+                    mask: HDI_TEXT | HDI_FORMAT,
+                    cxy: 0,
+                    psz_text: buf.as_mut_ptr(),
+                    hbm: null_mut(),
+                    cch_text_max: buf.len() as i32,
+                    fmt: 0,
+                    l_param: 0,
+                    i_image: 0,
+                    i_order: 0,
+                    type_: 0,
+                    pv_filter: null_mut(),
+                    state: 0,
+                };
+                let _ = SendMessageW(
+                    nmcd.hdr.hwnd_from,
+                    HDM_GETITEMW,
+                    nmcd.dw_item_spec,
+                    &mut hdi as *mut HDITEMW as isize,
+                );
+
+                let align = if (hdi.fmt & HDF_RIGHT) != 0 {
+                    DT_RIGHT
+                } else if (hdi.fmt & HDF_CENTER) != 0 {
+                    DT_CENTER
+                } else {
+                    DT_LEFT
+                };
+
+                let mut text_rc = RECT {
+                    left: nmcd.rc.left + self.scale(6),
+                    top: nmcd.rc.top,
+                    right: nmcd.rc.right - self.scale(6),
+                    bottom: nmcd.rc.bottom - 1,
+                };
+                let _ = SetBkMode(nmcd.hdc, TRANSPARENT);
+                let _ = SelectObject(nmcd.hdc, self.gdi.font_bold);
+                let _ = SetTextColor(nmcd.hdc, CLR_TEXT_PRIMARY);
+                let _ = DrawTextW(
+                    nmcd.hdc,
+                    buf.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+
+                CDRF_SKIPDEFAULT
+            }
+            _ => CDRF_DODEFAULT,
+        }
+    }
+
+    unsafe fn save_report_dialog(&self) {
+        let raw_report = self.ctx.export_report_pl();
+        // Ensure standard Windows CRLF line endings without doubling existing CRLF
+        let normalized = raw_report.replace("\r\n", "\n").replace('\n', "\r\n");
+
+        let base_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let default_path = base_dir.join("raport-idle-guardian.txt");
+        let default_str = default_path.to_string_lossy();
+
+        let mut file_buf = [0u16; 1024];
+        for (i, code) in default_str.encode_utf16().take(file_buf.len() - 1).enumerate() {
+            file_buf[i] = code;
+        }
+
+        let filter: Vec<u16> =
+            "Pliki tekstowe (*.txt)\0*.txt\0Wszystkie pliki (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let def_ext = to_wide("txt");
+        let dlg_title = to_wide("Zapisz raport diagnostyczny — Idle Strażnik");
+
+        let mut ofn = OPENFILENAMEW {
+            l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwnd_owner: self.hwnd.get(),
+            h_instance: self.hinstance,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: file_buf.as_mut_ptr(),
+            n_max_file: file_buf.len() as u32,
+            lpstr_file_title: null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: null(),
+            lpstr_title: dlg_title.as_ptr(),
+            flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: None,
+            lp_template_name: null(),
+            pv_reserved: null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let chosen_path = if GetSaveFileNameW(&mut ofn) != 0 {
+            let nul_pos = file_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(file_buf.len());
+            PathBuf::from(String::from_utf16_lossy(&file_buf[..nul_pos]))
+        } else if CommDlgExtendedError() == 0 {
+            // User cancelled dialog
+            return;
+        } else {
+            // Headless fallback
+            default_path
+        };
+
+        let caption = to_wide("Idle Strażnik — Raport diagnostyczny");
+        match std::fs::write(&chosen_path, normalized.as_bytes()) {
+            Ok(()) => {
+                let msg = format!(
+                    "Raport diagnostyczny został zapisany pomyślnie:\r\n\r\n{}",
+                    chosen_path.display()
+                );
+                self.set_inspector_text(&format!("Zapisano raport: {}", chosen_path.display()));
+                let wide_msg = to_wide(&msg);
+                let _ = MessageBoxW(
+                    self.hwnd.get(),
+                    wide_msg.as_ptr(),
+                    caption.as_ptr(),
+                    MB_ICONINFORMATION,
+                );
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Nie udało się zapisać raportu pod ścieżką:\r\n{}\r\n\r\nBłąd: {}",
+                    chosen_path.display(),
+                    err
+                );
+                let wide_msg = to_wide(&msg);
+                let _ = MessageBoxW(
+                    self.hwnd.get(),
+                    wide_msg.as_ptr(),
+                    caption.as_ptr(),
+                    MB_ICONERROR,
+                );
+            }
+        }
+    }
+
+    unsafe fn check_autoclose(&self) {
+        if let Some(target_ms) = self.autoclose_ms.get() {
+            if self.timer_ticks.get() >= 2 {
+                let elapsed = get_tick_ms().saturating_sub(self.start_tick_ms);
+                if elapsed >= target_ms {
+                    self.autoclose_ms.set(None);
+                    let _ = PostMessageW(self.hwnd.get(), WM_CLOSE, 0, 0);
+                } else if !self.autoclose_scheduled.get() {
+                    let rem = (target_ms - elapsed).clamp(20, 60_000) as u32;
+                    self.autoclose_scheduled.set(true);
+                    let _ = SetTimer(self.hwnd.get(), TIMER_ID_AUTOCLOSE, rem, null());
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn listview_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const GuiState;
+    if !ptr.is_null() {
+        let state = &*ptr;
+        if msg == WM_NOTIFY && l_param != 0 {
+            let nmhdr = &*(l_param as *const NMHDR);
+            if nmhdr.hwnd_from == state.hwnd_list_header.get() && nmhdr.code == NM_CUSTOMDRAW {
+                return state.on_header_custom_draw(l_param);
+            }
+        }
+        let orig = state.orig_list_wndproc.get();
+        if orig != 0 {
+            let prev: WNDPROC = std::mem::transmute(orig);
+            return CallWindowProcW(prev, hwnd, msg, w_param, l_param);
+        }
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+unsafe extern "system" fn main_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(l_param as *const CREATESTRUCTW);
+        let state_ptr = cs.lp_create_params as *const GuiState;
+        if !state_ptr.is_null() {
+            (*state_ptr).hwnd.set(hwnd);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+        return DefWindowProcW(hwnd, msg, w_param, l_param);
+    }
+
+    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const GuiState;
+    if state_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, w_param, l_param);
+    }
+    let state = &*state_ptr;
+
+    match msg {
+        WM_CREATE => {
+            let dark_on: i32 = 1;
+            let hr = DwmSetWindowAttribute(
+                hwnd,
+                20,
+                &dark_on as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
+            );
+            if hr < 0 {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    19,
+                    &dark_on as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+
+            state.create_children(hwnd);
+            let _ = SetTimer(hwnd, TIMER_ID_REFRESH, 500, null());
+            0
+        }
+
+        WM_GETMINMAXINFO => {
+            if l_param != 0 {
+                let mmi = &mut *(l_param as *mut MINMAXINFO);
+                mmi.pt_min_track_size.x = state.scale(760);
+                mmi.pt_min_track_size.y = state.scale(500);
+            }
+            0
+        }
+
+        WM_SIZE => {
+            state.layout_children();
+            let _ = InvalidateRect(hwnd, null(), 0);
+            0
+        }
+
+        WM_ERASEBKGND => 1,
+
+        WM_PAINT => {
+            state.on_paint(hwnd);
+            0
+        }
+
+        WM_DRAWITEM => {
+            if l_param != 0 {
+                let dis = &*(l_param as *const DRAWITEMSTRUCT);
+                return state.on_draw_item(dis);
+            }
+            0
+        }
+
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+            let hdc = w_param as HDC;
+            let child = l_param as HWND;
+            if child == state.hwnd_inspector.get() {
+                let _ = SetTextColor(hdc, CLR_TEXT_PRIMARY);
+                let _ = SetBkColor(hdc, CLR_BG_INSPECTOR);
+                return state.gdi.br_bg_inspector as LRESULT;
+            }
+            let _ = SetTextColor(hdc, CLR_TEXT_PRIMARY);
+            let _ = SetBkColor(hdc, CLR_BG_MAIN);
+            state.gdi.br_bg_main as LRESULT
+        }
+
+        WM_COMMAND => {
+            let id = w_param & 0xFFFF;
+            let notify_code = ((w_param >> 16) & 0xFFFF) as u16;
+            state.on_command(id, notify_code);
+            0
+        }
+
+        WM_NOTIFY => {
+            if l_param != 0 {
+                let nmhdr = &*(l_param as *const NMHDR);
+                if nmhdr.id_from == IDC_LISTVIEW || nmhdr.hwnd_from == state.hwnd_list.get() {
+                    return state.on_listview_notify(l_param);
+                }
+            }
+            0
+        }
+
+        WM_TIMER => {
+            if w_param == TIMER_ID_REFRESH {
+                if state.ctx.shutdown.load(Ordering::Relaxed) {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    return 0;
+                }
+                let next_tick = state.timer_ticks.get().saturating_add(1);
+                state.timer_ticks.set(next_tick);
+                state.refresh_ui(false);
+                let _ = UpdateWindow(hwnd);
+                state.check_autoclose();
+            } else if w_param == TIMER_ID_AUTOCLOSE {
+                let _ = KillTimer(hwnd, TIMER_ID_AUTOCLOSE);
+                state.autoclose_ms.set(None);
+                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            0
+        }
+
+        WM_CLOSE => {
+            state.ctx.shutdown.store(true, Ordering::SeqCst);
+            let _ = DestroyWindow(hwnd);
+            0
+        }
+
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_ID_REFRESH);
+            let _ = KillTimer(hwnd, TIMER_ID_AUTOCLOSE);
+            state.ctx.shutdown.store(true, Ordering::SeqCst);
+            PostQuitMessage(0);
+            0
+        }
+
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+pub fn run_gui(ctx: Arc<SharedContext>) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDPIAware();
+
+        let icc = INITCOMMONCONTROLSEX {
+            dw_size: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dw_icc: ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
+
+        let hinstance = GetModuleHandleW(null());
+        let screen_dc = GetDC(null_mut());
+        let dpi = if !screen_dc.is_null() {
+            let d = GetDeviceCaps(screen_dc, LOGPIXELSY);
+            let _ = ReleaseDC(null_mut(), screen_dc);
+            if d > 0 {
+                d.clamp(96, 384)
+            } else {
+                96
+            }
+        } else {
+            96
+        };
+
+        let autoclose_ms = std::env::var("IDLE_GUARDIAN_AUTOCLOSE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0);
+
+        let gdi = GdiResources::create(dpi);
+        let bg_brush = gdi.br_bg_main;
+
+        let state = Box::new(GuiState {
+            ctx: ctx.clone(),
+            hinstance,
+            dpi,
+            gdi,
+            hwnd: Cell::new(null_mut()),
+            hwnd_btn_arm: Cell::new(null_mut()),
+            hwnd_btn_pause: Cell::new(null_mut()),
+            hwnd_btn_save: Cell::new(null_mut()),
+            hwnd_chk_idle: Cell::new(null_mut()),
+            hwnd_chk_moves: Cell::new(null_mut()),
+            hwnd_tab_inputs: Cell::new(null_mut()),
+            hwnd_tab_spikes: Cell::new(null_mut()),
+            hwnd_tab_procs: Cell::new(null_mut()),
+            hwnd_list: Cell::new(null_mut()),
+            hwnd_list_header: Cell::new(null_mut()),
+            orig_list_wndproc: Cell::new(0),
+            hwnd_inspector: Cell::new(null_mut()),
+            active_tab: Cell::new(ViewTab::Inputs),
+            start_tick_ms: get_tick_ms(),
+            timer_ticks: Cell::new(0),
+            autoclose_ms: Cell::new(autoclose_ms),
+            autoclose_scheduled: Cell::new(false),
+            header_snap: RefCell::new(HeaderSnapshot::default()),
+            table_meta: RefCell::new(TableMeta::default()),
+        });
+
+        let class_name = to_wide("IdleGuardianMainWindowClass");
+        let wcx = WNDCLASSEXW {
+            cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfn_wnd_proc: Some(main_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinstance,
+            h_icon: LoadIconW(null_mut(), IDI_APPLICATION_ID as *const u16),
+            h_cursor: LoadCursorW(null_mut(), IDC_ARROW_ID as *const u16),
+            hbr_background: bg_brush,
+            lpsz_menu_name: null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: LoadIconW(null_mut(), IDI_APPLICATION_ID as *const u16),
+        };
+
+        if RegisterClassExW(&wcx as *const WNDCLASSEXW as *const c_void) == 0 {
+            let err = GetLastError();
+            if err != 1410 {
+                return Err(format!(
+                    "RegisterClassExW nie powiodło się (kod Win32: {})",
+                    err
+                ));
+            }
+        }
+
+        let win_w = state.scale(920);
+        let win_h = state.scale(620);
+        let scr_w = GetSystemMetrics(SM_CXSCREEN);
+        let scr_h = GetSystemMetrics(SM_CYSCREEN);
+        let pos_x = if scr_w > win_w {
+            (scr_w - win_w) / 2
+        } else {
+            24
+        };
+        let pos_y = if scr_h > win_h {
+            (scr_h - win_h) / 2
+        } else {
+            24
+        };
+
+        let title = to_wide(
+            "Idle Strażnik — Monitor Bezczynności, Kliknięć (Dotyk vs Program) i Skoków Zasobów",
+        );
+        let state_ptr = &*state as *const GuiState as *mut c_void;
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            pos_x,
+            pos_y,
+            win_w,
+            win_h,
+            null_mut(),
+            null_mut(),
+            hinstance,
+            state_ptr,
+        );
+
+        if hwnd.is_null() {
+            let err = GetLastError();
+            let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            return Err(format!(
+                "CreateWindowExW nie powiodło się (kod Win32: {})",
+                err
+            ));
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+
+        let mut msg = MSG::default();
+        loop {
+            let ret = GetMessageW(&mut msg as *mut MSG as *mut c_void, null_mut(), 0, 0);
+            if ret <= 0 {
+                break;
+            }
+            let _ = TranslateMessage(&msg as *const MSG as *const c_void);
+            let _ = DispatchMessageW(&msg as *const MSG as *const c_void);
+        }
+
+        ctx.shutdown.store(true, Ordering::SeqCst);
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+        drop(state);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_win64_struct_sizes_and_colors() {
+        assert_eq!(std::mem::size_of::<POINT>(), 8);
+        assert_eq!(std::mem::size_of::<RECT>(), 16);
+        assert_eq!(std::mem::size_of::<PAINTSTRUCT>(), 72);
+        assert_eq!(std::mem::size_of::<WNDCLASSEXW>(), 80);
+        assert_eq!(std::mem::size_of::<MSG>(), 48);
+        assert_eq!(std::mem::size_of::<DRAWITEMSTRUCT>(), 64);
+        assert_eq!(std::mem::size_of::<NMHDR>(), 24);
+        assert_eq!(std::mem::size_of::<NMCUSTOMDRAW>(), 80);
+        assert_eq!(std::mem::size_of::<NMLVCUSTOMDRAW>(), 136);
+        assert_eq!(std::mem::size_of::<NMLISTVIEW>(), 64);
+        assert_eq!(std::mem::size_of::<OPENFILENAMEW>(), 152);
+        assert_eq!(rgb(0x11, 0x22, 0x33), 0x00332211);
+    }
+
+    #[test]
+    fn test_polish_diagnostics_and_idle_formatting() {
+        assert_eq!(format_idle_pl(5), "0m 05s");
+        assert_eq!(format_idle_pl(125), "2m 05s");
+        assert_eq!(format_idle_pl(3665), "1g 01m 05s");
+        assert_eq!(format_idle_short(42), "42s");
+        assert_eq!(format_idle_short(125), "2m 05s");
+
+        let (v_touch, _) = diagnostic_verdict_pl(2, 0, 1, 0);
+        assert!(v_touch.contains("digitizera dotykowego"));
+
+        let (v_inj, _) = diagnostic_verdict_pl(0, 3, 0, 0);
+        assert!(v_inj.contains("SendInput"));
+
+        let (v_idle, _) = diagnostic_verdict_pl(0, 0, 0, 0);
+        assert!(v_idle.contains("Oczekiwanie"));
+    }
+}

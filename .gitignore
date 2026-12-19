@@ -1,0 +1,5 @@
+/target/
+/.cargo/
+/*.exe
+/*.pdb
+/raport-*.txt

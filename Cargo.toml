@@ -1,0 +1,18 @@
+[package]
+name = "idle-guardian"
+version = "0.1.0"
+edition = "2021"
+description = "Idle Strażnik — ultralekki monitor skoków CPU/dysku/sieci w bezczynności oraz źródła kliknięć (Dotyk vs SendInput vs Mysz HID) bez logowania klawiatury"
+
+[[bin]]
+name = "idle-guardian"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
