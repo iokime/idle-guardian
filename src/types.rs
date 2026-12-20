@@ -1,5 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -105,6 +106,87 @@ pub struct GuiOptions {
     pub initial_tab: ViewTab,
     pub initial_select_row: Option<usize>,
     pub preview_mode: bool,
+}
+
+pub fn normalize_process_key(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'')
+        .trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return String::new();
+    }
+
+    let full_lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        full_lower.as_str(),
+        "brak"
+            | "none"
+            | "n/a"
+            | "unknown"
+            | "nieznane"
+            | "system / stos sieciowy"
+            | "system / network stack"
+            | "brak widocznego procesu user-mode"
+            | "no visible user-mode process"
+    ) || full_lower.starts_with("system / stos sieciowy")
+        || full_lower.starts_with("system / network stack")
+    {
+        return String::new();
+    }
+
+    let mut paren_depth = 0usize;
+    let mut last_sep_end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => paren_depth = paren_depth.saturating_add(1),
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '\\' | '/' if paren_depth == 0 => {
+                last_sep_end = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    let mut base = trimmed[last_sep_end..].trim();
+    if let Some(idx) = base.find(" (") {
+        base = base[..idx].trim();
+    }
+    if let Some(idx) = base.find(" [") {
+        base = base[..idx].trim();
+    }
+
+    let base = base.trim_matches(|c: char| c == '"' || c == '\'').trim();
+    if base.is_empty() || base == "-" || base.starts_with('(') {
+        return String::new();
+    }
+
+    let key = base.to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "brak"
+            | "none"
+            | "n/a"
+            | "unknown"
+            | "nieznane"
+            | "system / stos sieciowy"
+            | "system / network stack"
+    ) {
+        return String::new();
+    }
+
+    if let Some(rest) = key.strip_prefix("pid") {
+        if rest.is_empty() {
+            return String::new();
+        }
+        let rest_trimmed =
+            rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':' || c == '#');
+        if !rest_trimmed.is_empty() && rest_trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return String::new();
+        }
+    }
+
+    key
 }
 
 pub fn localize_sentinel(s: &str, lang: Lang) -> String {
@@ -541,6 +623,7 @@ pub struct AppState {
     pub top_processes: Vec<ProcessSnap>,
     pub recent_cpu_active: Vec<RecentCpuActive>,
     pub config: MonitorConfig,
+    pub whitelist: BTreeSet<String>,
     pub touch_clicks_count: u64,
     pub injected_clicks_count: u64,
     pub hardware_mouse_clicks_count: u64,
@@ -550,7 +633,48 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn is_whitelisted(&self, raw_name_or_path: &str) -> bool {
+        if self.whitelist.is_empty() {
+            return false;
+        }
+        let key = normalize_process_key(raw_name_or_path);
+        !key.is_empty() && self.whitelist.contains(&key)
+    }
+
+    pub fn add_to_whitelist(&mut self, raw_name_or_path: &str) -> Option<String> {
+        let key = normalize_process_key(raw_name_or_path);
+        if key.is_empty() {
+            return None;
+        }
+        self.whitelist.insert(key.clone());
+        self.spikes.retain(|sp| {
+            normalize_process_key(&sp.process_name) != key
+                && normalize_process_key(&sp.exe_path) != key
+        });
+        self.recent_cpu_active.retain(|r| {
+            normalize_process_key(&r.name) != key && normalize_process_key(&r.exe_path) != key
+        });
+        Some(key)
+    }
+
+    pub fn remove_from_whitelist(&mut self, raw_name_or_path: &str) -> bool {
+        let key = normalize_process_key(raw_name_or_path);
+        if key.is_empty() {
+            return false;
+        }
+        self.whitelist.remove(&key)
+    }
+
+    pub fn clear_whitelist(&mut self) {
+        self.whitelist.clear();
+    }
+
     pub fn push_spike(&mut self, ev: SpikeEvent) {
+        if !self.whitelist.is_empty()
+            && (self.is_whitelisted(&ev.process_name) || self.is_whitelisted(&ev.exe_path))
+        {
+            return;
+        }
         self.spikes.push_front(ev);
         if self.spikes.len() > MAX_SPIKE_EVENTS {
             self.spikes.truncate(MAX_SPIKE_EVENTS);
@@ -643,8 +767,94 @@ impl SharedContext {
         st.bottom_screen_events_count = 0;
     }
 
+    pub fn whitelist_file_path() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return dir.join("idle-guardian-whitelist.txt");
+            }
+        }
+        PathBuf::from("idle-guardian-whitelist.txt")
+    }
+
+    fn load_whitelist_from_path(&self, path: &Path) {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let _ = st.add_to_whitelist(trimmed);
+        }
+    }
+
+    pub fn load_whitelist_from_disk(&self) {
+        let path = Self::whitelist_file_path();
+        self.load_whitelist_from_path(&path);
+    }
+
+    fn save_whitelist_to_path(&self, path: &Path) -> Result<(), String> {
+        let entries: Vec<String> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.whitelist.iter().cloned().collect()
+        };
+        let mut out = String::from(
+            "# Idle Strażnik / Idle Guardian — process whitelist (one process name per line)\n",
+        );
+        for item in &entries {
+            out.push_str(item);
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|e| format!("{}: {}", path.display(), e))
+    }
+
+    pub fn save_whitelist_to_disk(&self) -> Result<(), String> {
+        let path = Self::whitelist_file_path();
+        self.save_whitelist_to_path(&path)
+    }
+
+    pub fn add_process_to_whitelist(&self, raw_name_or_path: &str, persist: bool) -> Option<String> {
+        let added = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.add_to_whitelist(raw_name_or_path)
+        };
+        if added.is_some() && persist {
+            let _ = self.save_whitelist_to_disk();
+        }
+        added
+    }
+
+    pub fn remove_process_from_whitelist(&self, raw_name_or_path: &str, persist: bool) -> bool {
+        let removed = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.remove_from_whitelist(raw_name_or_path)
+        };
+        if removed && persist {
+            let _ = self.save_whitelist_to_disk();
+        }
+        removed
+    }
+
+    pub fn clear_whitelist(&self, persist: bool) {
+        let had_any = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let non_empty = !st.whitelist.is_empty();
+            st.clear_whitelist();
+            non_empty
+        };
+        if persist && (had_any || Self::whitelist_file_path().exists()) {
+            let _ = self.save_whitelist_to_disk();
+        }
+    }
+
     pub fn export_report_pl(&self) -> String {
         self.export_report(Lang::Pl)
+    }
+
+    pub fn export_report_for(&self, lang: Lang) -> String {
+        self.export_report(lang)
     }
 
     pub fn export_report(&self, lang: Lang) -> String {
@@ -812,6 +1022,17 @@ impl SharedContext {
                     format_bytes_per_sec(st.summary.total_net_tx_bps)
                 );
                 let _ = writeln!(out);
+
+                if !st.whitelist.is_empty() {
+                    let list: Vec<&str> = st.whitelist.iter().map(|s| s.as_str()).collect();
+                    let _ = writeln!(
+                        out,
+                        "--- BIAŁA LISTA PROCESÓW (ignorowane: {}) -----------------------------",
+                        list.len()
+                    );
+                    let _ = writeln!(out, "  {}", list.join(", "));
+                    let _ = writeln!(out);
+                }
 
                 let _ = writeln!(
                     out,
@@ -1018,6 +1239,17 @@ impl SharedContext {
                     format_bytes_per_sec(st.summary.total_net_tx_bps)
                 );
                 let _ = writeln!(out);
+
+                if !st.whitelist.is_empty() {
+                    let list: Vec<&str> = st.whitelist.iter().map(|s| s.as_str()).collect();
+                    let _ = writeln!(
+                        out,
+                        "--- PROCESS WHITELIST (ignored: {}) -----------------------------------",
+                        list.len()
+                    );
+                    let _ = writeln!(out, "  {}", list.join(", "));
+                    let _ = writeln!(out);
+                }
 
                 let _ = writeln!(
                     out,
@@ -1321,5 +1553,138 @@ mod tests {
         };
         ctx.set_launch_options(opts.clone());
         assert_eq!(ctx.launch_options(), opts);
+    }
+
+    #[test]
+    fn test_normalize_process_key_cases() {
+        assert_eq!(normalize_process_key(""), "");
+        assert_eq!(normalize_process_key("   "), "");
+        assert_eq!(normalize_process_key("-"), "");
+        assert_eq!(normalize_process_key("(brak procesu)"), "");
+        assert_eq!(normalize_process_key("(no process)"), "");
+        assert_eq!(normalize_process_key("(PID 0)"), "");
+        assert_eq!(normalize_process_key("(nieznany PID)"), "");
+        assert_eq!(normalize_process_key("System / Stos sieciowy"), "");
+        assert_eq!(normalize_process_key("System / Network stack"), "");
+        assert_eq!(normalize_process_key("pid 123"), "");
+        assert_eq!(normalize_process_key("PID 9876"), "");
+        assert_eq!(
+            normalize_process_key("PID 42 (proces systemowy/chroniony)"),
+            ""
+        );
+        assert_eq!(
+            normalize_process_key("PID 42 (system/protected process)"),
+            ""
+        );
+
+        assert_eq!(normalize_process_key("Explorer.EXE"), "explorer.exe");
+        assert_eq!(
+            normalize_process_key("  \"C:\\Windows\\System32\\svchost.exe\"  "),
+            "svchost.exe"
+        );
+        assert_eq!(
+            normalize_process_key("C:\\Program Files (x86)\\Vendor\\Updater.EXE (PID 4321)"),
+            "updater.exe"
+        );
+        assert_eq!(
+            normalize_process_key("C:/Program Files (x86)/App/Helper.exe"),
+            "helper.exe"
+        );
+        assert_eq!(
+            normalize_process_key("chrome.exe (PID 1122)"),
+            "chrome.exe"
+        );
+        assert_eq!(
+            normalize_process_key("onedrive.exe [Biała lista]"),
+            "onedrive.exe"
+        );
+    }
+
+    #[test]
+    fn test_whitelist_operations_retroactive_purge_and_disk_io() {
+        let mut st = AppState::default();
+
+        let make_spike = |id: u64, name: &str, path: &str| SpikeEvent {
+            id,
+            timestamp_str: "12:00:00.000".to_string(),
+            idle_secs: 30,
+            kind: SpikeKind::Cpu,
+            pid: 100 + id as u32,
+            process_name: name.to_string(),
+            exe_path: path.to_string(),
+            value_summary: "CPU: 25.0%".to_string(),
+            details: String::new(),
+            value_summary_en: "CPU: 25.0%".to_string(),
+            details_en: String::new(),
+            magnitude: 25.0,
+        };
+
+        st.push_spike(make_spike(
+            1,
+            "Defender.exe",
+            "C:\\Program Files\\Windows Defender\\Defender.exe",
+        ));
+        st.push_spike(make_spike(
+            2,
+            "mystery.exe",
+            "C:\\ProgramData\\Mystery\\mystery.exe",
+        ));
+        st.push_spike(make_spike(
+            3,
+            "other_label",
+            "C:\\Program Files (x86)\\Tools\\Defender.EXE",
+        ));
+        assert_eq!(st.spikes.len(), 3);
+
+        // Sentinel cannot be added
+        assert_eq!(st.add_to_whitelist("(brak procesu)"), None);
+        assert_eq!(st.add_to_whitelist("System / Stos sieciowy"), None);
+        assert!(st.whitelist.is_empty());
+
+        // Adding Defender.exe normalizes and retroactively purges spikes #1 and #3
+        let key = st.add_to_whitelist("C:\\Program Files\\Windows Defender\\Defender.EXE (PID 101)");
+        assert_eq!(key.as_deref(), Some("defender.exe"));
+        assert!(st.is_whitelisted("defender.exe"));
+        assert!(st.is_whitelisted("C:\\Windows\\Defender.EXE"));
+        assert!(!st.is_whitelisted("mystery.exe"));
+        assert_eq!(st.spikes.len(), 1);
+        assert_eq!(st.spikes[0].id, 2);
+
+        // Pushing a new spike for an already-whitelisted process is suppressed
+        st.push_spike(make_spike(4, "defender.exe", ""));
+        assert_eq!(st.spikes.len(), 1);
+
+        // Removing restores false on is_whitelisted
+        assert!(st.remove_from_whitelist("DEFENDER.EXE"));
+        assert!(!st.remove_from_whitelist("DEFENDER.EXE"));
+        assert!(!st.is_whitelisted("defender.exe"));
+
+        // SharedContext persistence & report rendering
+        let ctx = SharedContext::new();
+        assert_eq!(
+            ctx.add_process_to_whitelist("svchost.exe (PID 800)", false)
+                .as_deref(),
+            Some("svchost.exe")
+        );
+        let rep_pl = ctx.export_report(Lang::Pl);
+        let rep_en = ctx.export_report_for(Lang::En);
+        assert!(rep_pl.contains("BIAŁA LISTA PROCESÓW"));
+        assert!(rep_pl.contains("svchost.exe"));
+        assert!(rep_en.contains("PROCESS WHITELIST"));
+        assert!(rep_en.contains("svchost.exe"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "idle_guardian_wl_test_{}.txt",
+            std::process::id()
+        ));
+        ctx.save_whitelist_to_path(&tmp).expect("save whitelist");
+
+        let ctx2 = SharedContext::new();
+        ctx2.load_whitelist_from_path(&tmp);
+        assert!(ctx2.state.lock().unwrap().is_whitelisted("SVCHOST.EXE"));
+
+        ctx2.clear_whitelist(false);
+        assert!(!ctx2.state.lock().unwrap().is_whitelisted("svchost.exe"));
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -261,6 +261,8 @@ fn main() {
     let ctx = types::SharedContext::new();
     if preview_mode {
         preview::populate_preview_context(&ctx);
+    } else {
+        ctx.load_whitelist_from_disk();
     }
     ctx.set_launch_options(opts);
 

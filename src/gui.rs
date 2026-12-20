@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -6,9 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, localize_sentinel, GuiOptions, InputEventKind, InputOrigin,
-    Lang, MouseInputEvent, ProcessSnap, SharedContext, SpikeEvent, SpikeKind, ViewTab,
-    HISTORY_LEN,
+    format_bytes_per_sec, get_tick_ms, localize_sentinel, normalize_process_key, GuiOptions,
+    InputEventKind, InputOrigin, Lang, MouseInputEvent, ProcessSnap, SharedContext, SpikeEvent,
+    SpikeKind, ViewTab, HISTORY_LEN,
 };
 
 type BOOL = i32;
@@ -100,6 +101,11 @@ const CLR_ROW_SPIKE_NET_FG: u32 = rgb(250, 218, 146);
 const CLR_ROW_PROC_HOT_BG: u32 = rgb(21, 31, 45); // #151F2D
 const CLR_ROW_PROC_HOT_FG: u32 = rgb(235, 242, 250);
 
+const CLR_ROW_WHITELIST_BG: u32 = rgb(16, 22, 28); // #10161C
+const CLR_ROW_WHITELIST_FG: u32 = rgb(134, 146, 158);
+const CLR_ROW_PINNED_BG: u32 = rgb(48, 38, 18); // #302612
+const CLR_BG_BTN_WHITELIST_ACTIVE: u32 = rgb(22, 38, 56); // #162638
+
 // Win32 window styles & messages
 const CS_HREDRAW: u32 = 0x0002;
 const CS_VREDRAW: u32 = 0x0001;
@@ -130,6 +136,7 @@ const LVS_EX_DOUBLEBUFFER: usize = 0x00010000;
 const ICC_LISTVIEW_CLASSES: u32 = 0x00000001;
 const ICC_TAB_CLASSES: u32 = 0x00000008;
 
+const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const GWLP_WNDPROC: i32 = -4;
 const GWLP_USERDATA: i32 = -21;
@@ -146,6 +153,7 @@ const WM_DRAWITEM: u32 = 0x002B;
 const WM_MEASUREITEM: u32 = 0x002C;
 const WM_SETFONT: u32 = 0x0030;
 const WM_NOTIFY: u32 = 0x004E;
+const WM_CONTEXTMENU: u32 = 0x007B;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
@@ -159,10 +167,13 @@ const LVM_FIRST: u32 = 0x1000;
 const LVM_SETBKCOLOR: u32 = LVM_FIRST + 1;
 const LVM_DELETEITEM: u32 = LVM_FIRST + 8;
 const LVM_DELETEALLITEMS: u32 = LVM_FIRST + 9;
+const LVM_HITTEST: u32 = LVM_FIRST + 18;
+const LVM_SCROLL: u32 = LVM_FIRST + 20;
 const LVM_DELETECOLUMN: u32 = LVM_FIRST + 28;
 const LVM_GETHEADER: u32 = LVM_FIRST + 31;
 const LVM_SETTEXTCOLOR: u32 = LVM_FIRST + 36;
 const LVM_SETTEXTBKCOLOR: u32 = LVM_FIRST + 38;
+const LVM_GETTOPINDEX: u32 = LVM_FIRST + 39;
 const LVM_SETITEMSTATE: u32 = LVM_FIRST + 43;
 const LVM_GETCOLUMNWIDTH: u32 = LVM_FIRST + 29;
 const LVM_SETCOLUMNWIDTH: u32 = LVM_FIRST + 30;
@@ -193,8 +204,32 @@ const HDF_CENTER: i32 = 0x0002;
 
 // Notifications & CustomDraw
 const NM_CLICK: u32 = (-2i32) as u32;
+const NM_DBLCLK: u32 = (-3i32) as u32;
+const NM_RCLICK: u32 = (-5i32) as u32;
 const NM_CUSTOMDRAW: u32 = (-12i32) as u32;
 const LVN_ITEMCHANGED: u32 = (-101i32) as u32;
+
+// Clipboard & Popup Menu constants
+const GMEM_MOVEABLE: u32 = 0x0002;
+const CF_UNICODETEXT: u32 = 13;
+
+const MF_STRING: u32 = 0x00000000;
+const MF_GRAYED: u32 = 0x00000001;
+const MF_DISABLED: u32 = 0x00000002;
+const MF_SEPARATOR: u32 = 0x00000800;
+
+const TPM_LEFTALIGN: u32 = 0x0000;
+const TPM_TOPALIGN: u32 = 0x0000;
+const TPM_RIGHTBUTTON: u32 = 0x0002;
+const TPM_NONOTIFY: u32 = 0x0080;
+const TPM_RETURNCMD: u32 = 0x0100;
+
+const CMD_COPY_FULL_ROW: usize = 1000;
+const CMD_COPY_FIELD_BASE: usize = 1100;
+const CMD_TOGGLE_WHITELIST: usize = 1200;
+const CMD_UNPIN_ROW: usize = 1300;
+const CMD_WL_CLEAR_ALL: usize = 1999;
+const CMD_WL_REMOVE_BASE: usize = 2000;
 
 const CDDS_PREPAINT: u32 = 0x00000001;
 const CDDS_POSTPAINT: u32 = 0x00000002;
@@ -247,6 +282,8 @@ const IDC_BTN_PAUSE: usize = 102;
 const IDC_BTN_SAVE: usize = 103;
 const IDC_CHK_IDLE: usize = 104;
 const IDC_CHK_MOVES: usize = 105;
+const IDC_BTN_WHITELIST: usize = 107;
+const IDC_BTN_UNPIN: usize = 108;
 const IDC_TAB_INPUTS: usize = 111;
 const IDC_TAB_SPIKES: usize = 112;
 const IDC_TAB_PROCS: usize = 113;
@@ -462,6 +499,16 @@ struct LVITEMW {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct LVHITTESTINFO {
+    pt: POINT,
+    flags: u32,
+    i_item: i32,
+    i_sub_item: i32,
+    i_group: i32,
+}
+
+#[repr(C)]
 struct HDITEMW {
     mask: u32,
     cxy: i32,
@@ -508,6 +555,10 @@ struct OPENFILENAMEW {
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
     fn GetLastError() -> u32;
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> HANDLE;
+    fn GlobalLock(h_mem: HANDLE) -> *mut c_void;
+    fn GlobalUnlock(h_mem: HANDLE) -> BOOL;
+    fn GlobalFree(h_mem: HANDLE) -> HANDLE;
 }
 
 #[link(name = "user32")]
@@ -594,6 +645,30 @@ extern "system" {
         u_type: u32,
     ) -> i32;
     fn GetSystemMetrics(n_index: i32) -> i32;
+    fn GetCursorPos(lp_point: *mut c_void) -> BOOL;
+    fn ClientToScreen(h_wnd: HWND, lp_point: *mut c_void) -> BOOL;
+    fn ScreenToClient(h_wnd: HWND, lp_point: *mut c_void) -> BOOL;
+    fn GetWindowRect(h_wnd: HWND, lp_rect: *mut c_void) -> BOOL;
+    fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
+    fn CloseClipboard() -> BOOL;
+    fn EmptyClipboard() -> BOOL;
+    fn SetClipboardData(u_format: u32, h_mem: HANDLE) -> HANDLE;
+    fn CreatePopupMenu() -> HMENU;
+    fn DestroyMenu(h_menu: HMENU) -> BOOL;
+    fn AppendMenuW(
+        h_menu: HMENU,
+        u_flags: u32,
+        u_id_new_item: usize,
+        lp_new_item: *const u16,
+    ) -> BOOL;
+    fn TrackPopupMenuEx(
+        h_menu: HMENU,
+        u_flags: u32,
+        x: i32,
+        y: i32,
+        hwnd: HWND,
+        lptpm: *const c_void,
+    ) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -819,6 +894,7 @@ enum RowHighlight {
     SpikeDisk,
     SpikeNet,
     ProcessHot,
+    ProcessWhitelisted,
 }
 
 impl RowHighlight {
@@ -839,6 +915,7 @@ impl RowHighlight {
             RowHighlight::SpikeDisk => (CLR_ROW_SPIKE_DISK_FG, CLR_ROW_SPIKE_DISK_BG),
             RowHighlight::SpikeNet => (CLR_ROW_SPIKE_NET_FG, CLR_ROW_SPIKE_NET_BG),
             RowHighlight::ProcessHot => (CLR_ROW_PROC_HOT_FG, CLR_ROW_PROC_HOT_BG),
+            RowHighlight::ProcessWhitelisted => (CLR_ROW_WHITELIST_FG, CLR_ROW_WHITELIST_BG),
         }
     }
 
@@ -852,8 +929,155 @@ impl RowHighlight {
             RowHighlight::SpikeDisk => CLR_ACCENT_GREEN,
             RowHighlight::SpikeNet => CLR_ACCENT_AMBER_TEXT,
             RowHighlight::ProcessHot => CLR_ACCENT_CYAN_TEXT,
+            RowHighlight::ProcessWhitelisted => CLR_ROW_WHITELIST_FG,
         }
     }
+}
+
+fn escape_menu_ampersands(s: &str) -> String {
+    s.replace('&', "&&")
+}
+
+fn truncate_menu_preview(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return trimmed.to_string();
+    }
+
+    // Smart middle-truncation for paths so both drive/prefix and .exe filename stay visible
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        if let Some(last_sep) = trimmed.rfind(|c| c == '\\' || c == '/') {
+            let tail: Vec<char> = trimmed[last_sep..].chars().collect();
+            if tail.len() + 6 < max_chars {
+                let head_keep = max_chars - tail.len() - 3;
+                let head: String = chars[..head_keep].iter().collect();
+                let tail_str: String = tail.into_iter().collect();
+                return format!("{}...{}", head, tail_str);
+            }
+        }
+    }
+
+    let keep = max_chars.saturating_sub(3);
+    let head: String = chars[..keep].iter().collect();
+    format!("{}...", head)
+}
+
+fn format_copy_field_menu_label(lang: Lang, field_name: &str, value: &str) -> String {
+    let preview = escape_menu_ampersands(&truncate_menu_preview(value, 42));
+    let field_esc = escape_menu_ampersands(field_name);
+    match lang {
+        Lang::Pl => format!("Kopiuj: {} ({})", field_esc, preview),
+        Lang::En => format!("Copy: {} ({})", field_esc, preview),
+    }
+}
+
+fn format_full_row_clipboard(cells: &[String]) -> String {
+    cells.join(" | ")
+}
+
+unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let wide = to_wide(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    if OpenClipboard(hwnd) == 0 {
+        return false;
+    }
+    let _ = EmptyClipboard();
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+    if hmem.is_null() {
+        let _ = CloseClipboard();
+        return false;
+    }
+    let ptr = GlobalLock(hmem) as *mut u16;
+    if ptr.is_null() {
+        let _ = GlobalFree(hmem);
+        let _ = CloseClipboard();
+        return false;
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+    let _ = GlobalUnlock(hmem);
+    let handle = SetClipboardData(CF_UNICODETEXT, hmem);
+    if handle.is_null() {
+        let _ = GlobalFree(hmem);
+        let _ = CloseClipboard();
+        return false;
+    }
+    let _ = CloseClipboard();
+    true
+}
+
+fn extract_suspect_first_process_key(suspect_processes: &str) -> String {
+    for part in suspect_processes.split(',') {
+        let s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        // Format from inputmon: "4321 updater.exe (8.5%)" or "updater.exe (8.5%)"
+        let candidate = if let Some((first_tok, rest)) = s.split_once(' ') {
+            if !first_tok.is_empty() && first_tok.chars().all(|c| c.is_ascii_digit()) {
+                rest.trim()
+            } else {
+                s
+            }
+        } else {
+            s
+        };
+        let key = normalize_process_key(candidate);
+        if !key.is_empty() {
+            return key;
+        }
+    }
+    String::new()
+}
+
+fn extract_input_whitelist_key(ev: &MouseInputEvent) -> String {
+    if let InputOrigin::SoftwareInjected {
+        suspect_processes, ..
+    } = &ev.origin
+    {
+        let suspect_key = extract_suspect_first_process_key(suspect_processes);
+        if !suspect_key.is_empty() {
+            return suspect_key;
+        }
+    }
+    let target_key = normalize_process_key(&ev.target_process);
+    if !target_key.is_empty() {
+        return target_key;
+    }
+    normalize_process_key(&ev.foreground_process)
+}
+
+fn extract_spike_whitelist_key(sp: &SpikeEvent) -> String {
+    let k1 = normalize_process_key(&sp.process_name);
+    if !k1.is_empty() {
+        return k1;
+    }
+    normalize_process_key(&sp.exe_path)
+}
+
+fn extract_process_whitelist_key(p: &ProcessSnap) -> String {
+    let k1 = normalize_process_key(&p.name);
+    if !k1.is_empty() {
+        return k1;
+    }
+    normalize_process_key(&p.exe_path)
+}
+
+fn whitelist_fingerprint(wl: &BTreeSet<String>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for entry in wl {
+        for b in entry.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (wl.len() as u64)
 }
 
 struct ColumnSpec {
@@ -967,21 +1191,25 @@ enum ViewSignature {
         oldest_id: u64,
         only_idle: bool,
         log_moves: bool,
+        wl_fp: u64,
     },
     Spikes {
         total_len: usize,
         newest_id: u64,
         oldest_id: u64,
         only_idle: bool,
+        wl_fp: u64,
     },
     Processes {
         sec_bucket: u64,
+        wl_fp: u64,
     },
 }
 
 #[derive(Clone, Default)]
 struct HeaderSnapshot {
     paused: bool,
+    is_pinned: bool,
     idle_secs: u64,
     sysmon_alive: bool,
     inputmon_alive: bool,
@@ -1003,34 +1231,74 @@ struct HeaderSnapshot {
     inputs_count: usize,
     spikes_count: usize,
     procs_count: usize,
+    whitelist_count: usize,
 }
 
+#[derive(Clone, Debug)]
 struct PreparedRow {
     entity_id: u64,
     highlight: RowHighlight,
     cells: Vec<String>,
     detail_text: String,
+    copy_fields: Vec<(String, String)>,
+    whitelist_key: String,
+    raw_proc_name: String,
+    raw_exe_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedRowState {
+    tab: ViewTab,
+    entity_id: u64,
+    visual_row_index: usize,
+    top_index: i32,
+    frozen_row_ids: Vec<u64>,
 }
 
 struct TableMeta {
+    rows: Vec<PreparedRow>,
     row_highlights: Vec<RowHighlight>,
     row_ids: Vec<u64>,
     row_details: Vec<String>,
     cached_cells: Vec<Vec<String>>,
     last_sig: ViewSignature,
     selected_id: Option<u64>,
+    pinned: Option<PinnedRowState>,
 }
 
 impl Default for TableMeta {
     fn default() -> Self {
         Self {
+            rows: Vec::new(),
             row_highlights: Vec::new(),
             row_ids: Vec::new(),
             row_details: Vec::new(),
             cached_cells: Vec::new(),
             last_sig: ViewSignature::Empty,
             selected_id: None,
+            pinned: None,
         }
+    }
+}
+
+impl TableMeta {
+    fn inspector_text_for_index(&self, idx: usize, lang: Lang) -> Option<String> {
+        let base = self.row_details.get(idx)?;
+        if let Some(pin) = &self.pinned {
+            if pin.visual_row_index == idx || Some(pin.entity_id) == self.row_ids.get(idx).copied()
+            {
+                let prefix = match lang {
+                    Lang::Pl => {
+                        "📌 WIERSZ PRZYPIĘTY POD KURSOREM (kliknij puste pole lub [Odepnij wiersz], aby wznowić) | "
+                    }
+                    Lang::En => {
+                        "📌 ROW PINNED UNDER CURSOR (click empty area or [Unpin row] to resume) | "
+                    }
+                };
+                return Some(format!("{}{}", prefix, base));
+            }
+        }
+        Some(base.clone())
     }
 }
 
@@ -1045,6 +1313,7 @@ struct GdiResources {
     br_bg_btn_pressed: HBRUSH,
     br_bg_btn_arm: HBRUSH,
     br_bg_btn_paused: HBRUSH,
+    br_bg_btn_whitelist_active: HBRUSH,
     br_bg_tab_active: HBRUSH,
     br_bg_tab_inactive: HBRUSH,
     br_border: HBRUSH,
@@ -1058,6 +1327,7 @@ struct GdiResources {
     br_row_even: HBRUSH,
     br_row_odd: HBRUSH,
     br_row_selected: HBRUSH,
+    br_row_pinned: HBRUSH,
     br_row_touch: HBRUSH,
     br_row_bottom: HBRUSH,
     br_row_injected: HBRUSH,
@@ -1065,6 +1335,7 @@ struct GdiResources {
     br_row_spike_disk: HBRUSH,
     br_row_spike_net: HBRUSH,
     br_row_proc_hot: HBRUSH,
+    br_row_whitelist: HBRUSH,
     br_spark_cpu_fill: HBRUSH,
     br_spark_disk_fill: HBRUSH,
     br_spark_net_fill: HBRUSH,
@@ -1075,6 +1346,7 @@ struct GdiResources {
     pen_border: HPEN,
     pen_row_border: HPEN,
     pen_row_selected_edge: HPEN,
+    pen_row_pinned_edge: HPEN,
     pen_check_white: HPEN,
 }
 
@@ -1147,6 +1419,7 @@ impl GdiResources {
             br_bg_btn_pressed: CreateSolidBrush(CLR_BG_BTN_PRESSED),
             br_bg_btn_arm: CreateSolidBrush(CLR_BG_BTN_ARM),
             br_bg_btn_paused: CreateSolidBrush(CLR_BG_BTN_PAUSED),
+            br_bg_btn_whitelist_active: CreateSolidBrush(CLR_BG_BTN_WHITELIST_ACTIVE),
             br_bg_tab_active: CreateSolidBrush(CLR_BG_TAB_ACTIVE),
             br_bg_tab_inactive: CreateSolidBrush(CLR_BG_TAB_INACTIVE),
             br_border: CreateSolidBrush(CLR_BORDER),
@@ -1160,6 +1433,7 @@ impl GdiResources {
             br_row_even: CreateSolidBrush(CLR_ROW_EVEN_BG),
             br_row_odd: CreateSolidBrush(CLR_ROW_ODD_BG),
             br_row_selected: CreateSolidBrush(CLR_ROW_SELECTED_BG),
+            br_row_pinned: CreateSolidBrush(CLR_ROW_PINNED_BG),
             br_row_touch: CreateSolidBrush(CLR_ROW_TOUCH_BG),
             br_row_bottom: CreateSolidBrush(CLR_ROW_BOTTOM_BG),
             br_row_injected: CreateSolidBrush(CLR_ROW_INJECTED_BG),
@@ -1167,6 +1441,7 @@ impl GdiResources {
             br_row_spike_disk: CreateSolidBrush(CLR_ROW_SPIKE_DISK_BG),
             br_row_spike_net: CreateSolidBrush(CLR_ROW_SPIKE_NET_BG),
             br_row_proc_hot: CreateSolidBrush(CLR_ROW_PROC_HOT_BG),
+            br_row_whitelist: CreateSolidBrush(CLR_ROW_WHITELIST_BG),
             br_spark_cpu_fill: CreateSolidBrush(CLR_SPARK_CPU_FILL),
             br_spark_disk_fill: CreateSolidBrush(CLR_SPARK_DISK_FILL),
             br_spark_net_fill: CreateSolidBrush(CLR_SPARK_NET_FILL),
@@ -1177,6 +1452,7 @@ impl GdiResources {
             pen_border: CreatePen(PS_SOLID, 1, CLR_BORDER),
             pen_row_border: CreatePen(PS_SOLID, 1, CLR_ROW_BORDER),
             pen_row_selected_edge: CreatePen(PS_SOLID, 1, CLR_ACCENT_BLUE),
+            pen_row_pinned_edge: CreatePen(PS_SOLID, 1, CLR_ACCENT_AMBER),
             pen_check_white: CreatePen(PS_SOLID, check_w, CLR_TEXT_PRIMARY),
         }
     }
@@ -1185,7 +1461,7 @@ impl GdiResources {
 impl Drop for GdiResources {
     fn drop(&mut self) {
         unsafe {
-            let objs: [HGDIOBJ; 41] = [
+            let objs: [HGDIOBJ; 45] = [
                 self.font_ui,
                 self.font_bold,
                 self.font_banner,
@@ -1196,6 +1472,7 @@ impl Drop for GdiResources {
                 self.br_bg_btn_pressed,
                 self.br_bg_btn_arm,
                 self.br_bg_btn_paused,
+                self.br_bg_btn_whitelist_active,
                 self.br_bg_tab_active,
                 self.br_bg_tab_inactive,
                 self.br_border,
@@ -1209,6 +1486,7 @@ impl Drop for GdiResources {
                 self.br_row_even,
                 self.br_row_odd,
                 self.br_row_selected,
+                self.br_row_pinned,
                 self.br_row_touch,
                 self.br_row_bottom,
                 self.br_row_injected,
@@ -1216,6 +1494,7 @@ impl Drop for GdiResources {
                 self.br_row_spike_disk,
                 self.br_row_spike_net,
                 self.br_row_proc_hot,
+                self.br_row_whitelist,
                 self.br_spark_cpu_fill,
                 self.br_spark_disk_fill,
                 self.br_spark_net_fill,
@@ -1226,6 +1505,7 @@ impl Drop for GdiResources {
                 self.pen_border,
                 self.pen_row_border,
                 self.pen_row_selected_edge,
+                self.pen_row_pinned_edge,
                 self.pen_check_white,
             ];
             for obj in objs {
@@ -1246,6 +1526,8 @@ struct GuiState {
     hwnd_btn_arm: Cell<HWND>,
     hwnd_btn_pause: Cell<HWND>,
     hwnd_btn_save: Cell<HWND>,
+    hwnd_btn_whitelist: Cell<HWND>,
+    hwnd_btn_unpin: Cell<HWND>,
     hwnd_chk_idle: Cell<HWND>,
     hwnd_chk_moves: Cell<HWND>,
     hwnd_tab_inputs: Cell<HWND>,
@@ -1260,6 +1542,9 @@ struct GuiState {
     active_tab: Cell<ViewTab>,
     lang: Cell<Lang>,
     initial_select_row: Cell<Option<usize>>,
+    suppress_itemchanged: Cell<bool>,
+    last_rclick_tick_ms: Cell<u64>,
+    inspector_override_until_ms: Cell<u64>,
     preview_mode: bool,
     preview_idle_secs: u64,
     start_tick_ms: u64,
@@ -1317,18 +1602,25 @@ impl GuiState {
         }
     }
 
+    unsafe fn set_inspector_feedback(&self, text: &str) {
+        self.inspector_override_until_ms
+            .set(get_tick_ms().saturating_add(3500));
+        self.set_inspector_text(text);
+    }
+
     unsafe fn create_children(&self, hwnd: HWND) {
         let btn_class = to_wide("BUTTON");
         let edit_class = to_wide("EDIT");
         let lv_class = to_wide("SysListView32");
         let empty = to_wide("");
 
-        let mk_owner_btn = |id: usize| -> HWND {
+        let mk_owner_btn = |id: usize, visible: bool| -> HWND {
+            let vis_flag = if visible { WS_VISIBLE } else { 0 };
             CreateWindowExW(
                 0,
                 btn_class.as_ptr(),
                 empty.as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                WS_CHILD | vis_flag | WS_TABSTOP | BS_OWNERDRAW,
                 0,
                 0,
                 10,
@@ -1340,16 +1632,21 @@ impl GuiState {
             )
         };
 
-        self.hwnd_btn_arm.set(mk_owner_btn(IDC_BTN_ARM));
-        self.hwnd_btn_pause.set(mk_owner_btn(IDC_BTN_PAUSE));
-        self.hwnd_btn_save.set(mk_owner_btn(IDC_BTN_SAVE));
-        self.hwnd_chk_idle.set(mk_owner_btn(IDC_CHK_IDLE));
-        self.hwnd_chk_moves.set(mk_owner_btn(IDC_CHK_MOVES));
-        self.hwnd_tab_inputs.set(mk_owner_btn(IDC_TAB_INPUTS));
-        self.hwnd_tab_spikes.set(mk_owner_btn(IDC_TAB_SPIKES));
-        self.hwnd_tab_procs.set(mk_owner_btn(IDC_TAB_PROCS));
-        self.hwnd_btn_lang_pl.set(mk_owner_btn(IDC_BTN_LANG_PL));
-        self.hwnd_btn_lang_en.set(mk_owner_btn(IDC_BTN_LANG_EN));
+        self.hwnd_btn_arm.set(mk_owner_btn(IDC_BTN_ARM, true));
+        self.hwnd_btn_pause.set(mk_owner_btn(IDC_BTN_PAUSE, true));
+        self.hwnd_btn_save.set(mk_owner_btn(IDC_BTN_SAVE, true));
+        self.hwnd_btn_whitelist
+            .set(mk_owner_btn(IDC_BTN_WHITELIST, true));
+        self.hwnd_btn_unpin.set(mk_owner_btn(IDC_BTN_UNPIN, false));
+        self.hwnd_chk_idle.set(mk_owner_btn(IDC_CHK_IDLE, true));
+        self.hwnd_chk_moves.set(mk_owner_btn(IDC_CHK_MOVES, true));
+        self.hwnd_tab_inputs.set(mk_owner_btn(IDC_TAB_INPUTS, true));
+        self.hwnd_tab_spikes.set(mk_owner_btn(IDC_TAB_SPIKES, true));
+        self.hwnd_tab_procs.set(mk_owner_btn(IDC_TAB_PROCS, true));
+        self.hwnd_btn_lang_pl
+            .set(mk_owner_btn(IDC_BTN_LANG_PL, true));
+        self.hwnd_btn_lang_en
+            .set(mk_owner_btn(IDC_BTN_LANG_EN, true));
 
         let hwnd_lv = CreateWindowExW(
             0,
@@ -1444,26 +1741,30 @@ impl GuiState {
         let tab_h = self.tab_row_height();
         let insp_h = self.inspector_height();
 
-        // Row 1: Action buttons (left) & filter checkboxes (right)
+        // Row 1: Action buttons + Whitelist button (left) & filter checkboxes (right)
         let tb_y = hdr_h + self.scale(3);
         let btn_h = tb_h - self.scale(6);
         let mut x = pad;
 
-        let arm_w = self.scale(130);
+        let arm_w = self.scale(120);
         let _ = MoveWindow(self.hwnd_btn_arm.get(), x, tb_y, arm_w, btn_h, 1);
         x += arm_w + gap;
 
-        let pause_w = self.scale(128);
+        let pause_w = self.scale(120);
         let _ = MoveWindow(self.hwnd_btn_pause.get(), x, tb_y, pause_w, btn_h, 1);
         x += pause_w + gap;
 
-        let save_w = self.scale(136);
+        let save_w = self.scale(126);
         let _ = MoveWindow(self.hwnd_btn_save.get(), x, tb_y, save_w, btn_h, 1);
+        x += save_w + gap;
 
-        let chk_moves_w = self.scale(148);
+        let wl_w = self.scale(118);
+        let _ = MoveWindow(self.hwnd_btn_whitelist.get(), x, tb_y, wl_w, btn_h, 1);
+
+        let chk_moves_w = self.scale(152);
         let chk_idle_w = self.scale(164);
-        let chk_moves_x = (w - pad - chk_moves_w).max(x + save_w + gap + chk_idle_w + gap);
-        let chk_idle_x = (chk_moves_x - gap - chk_idle_w).max(x + save_w + gap);
+        let chk_moves_x = (w - pad - chk_moves_w).max(x + wl_w + gap + chk_idle_w + gap);
+        let chk_idle_x = (chk_moves_x - gap - chk_idle_w).max(x + wl_w + gap);
 
         let _ = MoveWindow(
             self.hwnd_chk_idle.get(),
@@ -1482,7 +1783,7 @@ impl GuiState {
             1,
         );
 
-        // Row 2: View mode tabs (left) + [ PL | EN ] segmented switcher (right)
+        // Row 2: View mode tabs (left) + optional [ Unpin ] pill + [ PL | EN ] switcher (right)
         let tab_y = hdr_h + tb_h + self.scale(2);
         let tab_item_h = tab_h - self.scale(2);
         let lang_btn_w = self.scale(38);
@@ -1505,7 +1806,26 @@ impl GuiState {
             1,
         );
 
-        let max_tabs_right = (pl_x - self.scale(8)).max(pad + self.scale(320));
+        let is_pinned = self.table_meta.borrow().pinned.is_some();
+        let right_controls_left = if is_pinned {
+            let unpin_w = self.scale(128);
+            let unpin_x = (pl_x - gap - unpin_w).max(pad + self.scale(310));
+            let _ = MoveWindow(
+                self.hwnd_btn_unpin.get(),
+                unpin_x,
+                tab_y,
+                unpin_w,
+                tab_item_h,
+                1,
+            );
+            let _ = ShowWindow(self.hwnd_btn_unpin.get(), SW_SHOW);
+            unpin_x
+        } else {
+            let _ = ShowWindow(self.hwnd_btn_unpin.get(), SW_HIDE);
+            pl_x
+        };
+
+        let max_tabs_right = (right_controls_left - self.scale(8)).max(pad + self.scale(300));
         let avail_tabs_w = max_tabs_right - pad - self.scale(8);
         let desired_sum = self.scale(200) + self.scale(268) + self.scale(174);
         let (t1_w, t2_w, t3_w) = if avail_tabs_w >= desired_sum {
@@ -1586,6 +1906,7 @@ impl GuiState {
 
         {
             let mut meta = self.table_meta.borrow_mut();
+            meta.rows.clear();
             meta.row_highlights.clear();
             meta.row_ids.clear();
             meta.row_details.clear();
@@ -1694,6 +2015,42 @@ impl GuiState {
             ),
         };
 
+        let pos_full_val = format!("({}, {}) [{}]", ev.x, ev.y, zone_full);
+        let mut copy_fields = match lang {
+            Lang::Pl => vec![
+                ("Czas".to_string(), ev.timestamp_str.clone()),
+                ("Zdarzenie".to_string(), ev.kind.label(lang).to_string()),
+                ("Źródło".to_string(), ev.origin.short_label(lang).to_string()),
+                ("Pozycja / Strefa".to_string(), pos_full_val),
+                ("Cel pod kursorem (proces)".to_string(), target_proc.clone()),
+            ],
+            Lang::En => vec![
+                ("Time".to_string(), ev.timestamp_str.clone()),
+                ("Event".to_string(), ev.kind.label(lang).to_string()),
+                ("Origin".to_string(), ev.origin.short_label(lang).to_string()),
+                ("Position / Zone".to_string(), pos_full_val),
+                ("Target process".to_string(), target_proc.clone()),
+            ],
+        };
+        if !target_win.is_empty() {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Okno pod kursorem".to_string(),
+                    Lang::En => "Target window".to_string(),
+                },
+                target_win,
+            ));
+        }
+        copy_fields.push((
+            match lang {
+                Lang::Pl => "Szczegóły / Podejrzany".to_string(),
+                Lang::En => "Details / Suspect".to_string(),
+            },
+            detail_col.clone(),
+        ));
+
+        let whitelist_key = extract_input_whitelist_key(ev);
+
         PreparedRow {
             entity_id: ev.id,
             highlight,
@@ -1707,6 +2064,10 @@ impl GuiState {
                 detail_col,
             ],
             detail_text: full_inspector,
+            copy_fields,
+            whitelist_key,
+            raw_proc_name: ev.target_process.clone(),
+            raw_exe_path: String::new(),
         }
     }
 
@@ -1756,6 +2117,36 @@ impl GuiState {
             ),
         };
 
+        let mut copy_fields = match lang {
+            Lang::Pl => vec![
+                ("Czas".to_string(), sp.timestamp_str.clone()),
+                ("Typ".to_string(), sp.kind.label(lang).to_string()),
+                ("Nazwa procesu".to_string(), proc_name.to_string()),
+                ("PID".to_string(), sp.pid.to_string()),
+                ("Skok / Wartość".to_string(), val_summary.to_string()),
+                ("Szczegóły / IP".to_string(), details.to_string()),
+            ],
+            Lang::En => vec![
+                ("Time".to_string(), sp.timestamp_str.clone()),
+                ("Type".to_string(), sp.kind.label(lang).to_string()),
+                ("Process name".to_string(), proc_name.to_string()),
+                ("PID".to_string(), sp.pid.to_string()),
+                ("Spike / Value".to_string(), val_summary.to_string()),
+                ("Details / IP".to_string(), details.to_string()),
+            ],
+        };
+        if !sp.exe_path.is_empty() {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Ścieżka .exe".to_string(),
+                    Lang::En => "Executable path".to_string(),
+                },
+                sp.exe_path.clone(),
+            ));
+        }
+
+        let whitelist_key = extract_spike_whitelist_key(sp);
+
         PreparedRow {
             entity_id: sp.id,
             highlight,
@@ -1769,14 +2160,20 @@ impl GuiState {
                 sp.exe_path.clone(),
             ],
             detail_text: full_inspector,
+            copy_fields,
+            whitelist_key,
+            raw_proc_name: sp.process_name.clone(),
+            raw_exe_path: sp.exe_path.clone(),
         }
     }
 
-    fn prepare_process_row(p: &ProcessSnap, lang: Lang) -> PreparedRow {
+    fn prepare_process_row(p: &ProcessSnap, is_whitelisted: bool, lang: Lang) -> PreparedRow {
         let is_hot = p.cpu_pct >= 3.0
             || p.disk_read_bps.saturating_add(p.disk_write_bps) >= 256 * 1024
             || p.net_conns > 0;
-        let highlight = if is_hot {
+        let highlight = if is_whitelisted {
+            RowHighlight::ProcessWhitelisted
+        } else if is_hot {
             RowHighlight::ProcessHot
         } else {
             RowHighlight::Normal
@@ -1788,15 +2185,35 @@ impl GuiState {
             p.remote_endpoints.clone()
         };
         let proc_name = localize_sentinel(&p.name, lang);
+        let display_proc_name = if is_whitelisted {
+            match lang {
+                Lang::Pl => format!("{} [Biała lista]", proc_name),
+                Lang::En => format!("{} [Whitelisted]", proc_name),
+            }
+        } else {
+            proc_name.clone()
+        };
+        let wl_note = if is_whitelisted {
+            match lang {
+                Lang::Pl => " [BIAŁA LISTA — ignorowany]",
+                Lang::En => " [WHITELISTED — ignored]",
+            }
+        } else {
+            ""
+        };
+
+        let read_str = format_bytes_per_sec(p.disk_read_bps);
+        let write_str = format_bytes_per_sec(p.disk_write_bps);
 
         let full_inspector = match lang {
             Lang::Pl => format!(
-                "Proces: {} (PID {}) | CPU: {:.1}% | Dysk Odczyt: {} | Dysk Zapis: {} | Połączenia: {}\r\nZdalne IP:Port: {} | Pełna ścieżka .exe: {}",
+                "Proces: {} (PID {}){} | CPU: {:.1}% | Dysk Odczyt: {} | Dysk Zapis: {} | Połączenia: {}\r\nZdalne IP:Port: {} | Pełna ścieżka .exe: {}",
                 proc_name,
                 p.pid,
+                wl_note,
                 p.cpu_pct,
-                format_bytes_per_sec(p.disk_read_bps),
-                format_bytes_per_sec(p.disk_write_bps),
+                read_str,
+                write_str,
                 p.net_conns,
                 remote,
                 if p.exe_path.is_empty() {
@@ -1806,12 +2223,13 @@ impl GuiState {
                 }
             ),
             Lang::En => format!(
-                "Process: {} (PID {}) | CPU: {:.1}% | Disk Read: {} | Disk Write: {} | Connections: {}\r\nRemote IP:Port: {} | Full .exe path: {}",
+                "Process: {} (PID {}){} | CPU: {:.1}% | Disk Read: {} | Disk Write: {} | Connections: {}\r\nRemote IP:Port: {} | Full .exe path: {}",
                 proc_name,
                 p.pid,
+                wl_note,
                 p.cpu_pct,
-                format_bytes_per_sec(p.disk_read_bps),
-                format_bytes_per_sec(p.disk_write_bps),
+                read_str,
+                write_str,
                 p.net_conns,
                 remote,
                 if p.exe_path.is_empty() {
@@ -1822,21 +2240,140 @@ impl GuiState {
             ),
         };
 
+        let disk_rw_copy = format!("R: {} | W: {}", read_str, write_str);
+        let mut copy_fields = match lang {
+            Lang::Pl => vec![
+                ("PID".to_string(), p.pid.to_string()),
+                ("Nazwa procesu".to_string(), proc_name),
+                ("CPU %".to_string(), format!("{:.1}%", p.cpu_pct)),
+                ("Dysk Odczyt / Zapis".to_string(), disk_rw_copy),
+            ],
+            Lang::En => vec![
+                ("PID".to_string(), p.pid.to_string()),
+                ("Process name".to_string(), proc_name),
+                ("CPU %".to_string(), format!("{:.1}%", p.cpu_pct)),
+                ("Disk Read / Write".to_string(), disk_rw_copy),
+            ],
+        };
+        if !p.remote_endpoints.is_empty() {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Zdalne IP:Port".to_string(),
+                    Lang::En => "Remote IP:Port".to_string(),
+                },
+                p.remote_endpoints.clone(),
+            ));
+        }
+        if !p.exe_path.is_empty() {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Ścieżka .exe".to_string(),
+                    Lang::En => "Executable path".to_string(),
+                },
+                p.exe_path.clone(),
+            ));
+        }
+
+        let whitelist_key = extract_process_whitelist_key(p);
+
         PreparedRow {
             entity_id: p.pid as u64,
             highlight,
             cells: vec![
                 p.pid.to_string(),
-                proc_name,
+                display_proc_name,
                 format!("{:.1}%", p.cpu_pct),
-                format_bytes_per_sec(p.disk_read_bps),
-                format_bytes_per_sec(p.disk_write_bps),
+                read_str,
+                write_str,
                 p.net_conns.to_string(),
                 remote,
                 p.exe_path.clone(),
             ],
             detail_text: full_inspector,
+            copy_fields,
+            whitelist_key,
+            raw_proc_name: p.name.clone(),
+            raw_exe_path: p.exe_path.clone(),
         }
+    }
+
+    fn build_frozen_input_rows(
+        frozen_ids: &[u64],
+        prev_rows: &[PreparedRow],
+        live_inputs: &VecDeque<MouseInputEvent>,
+        lang: Lang,
+    ) -> Vec<PreparedRow> {
+        let mut out = Vec::with_capacity(frozen_ids.len());
+        for (idx, &eid) in frozen_ids.iter().enumerate() {
+            if let Some(ev) = live_inputs.iter().find(|e| e.id == eid) {
+                out.push(Self::prepare_input_row(ev, lang));
+            } else if let Some(prev) = prev_rows
+                .get(idx)
+                .filter(|r| r.entity_id == eid)
+                .or_else(|| prev_rows.iter().find(|r| r.entity_id == eid))
+            {
+                out.push(prev.clone());
+            }
+        }
+        out
+    }
+
+    fn build_frozen_spike_rows(
+        frozen_ids: &[u64],
+        prev_rows: &[PreparedRow],
+        live_spikes: &VecDeque<SpikeEvent>,
+        lang: Lang,
+    ) -> Vec<PreparedRow> {
+        let mut out = Vec::with_capacity(frozen_ids.len());
+        for (idx, &eid) in frozen_ids.iter().enumerate() {
+            if let Some(sp) = live_spikes.iter().find(|s| s.id == eid) {
+                out.push(Self::prepare_spike_row(sp, lang));
+            } else if let Some(prev) = prev_rows
+                .get(idx)
+                .filter(|r| r.entity_id == eid)
+                .or_else(|| prev_rows.iter().find(|r| r.entity_id == eid))
+            {
+                out.push(prev.clone());
+            }
+        }
+        out
+    }
+
+    fn build_frozen_process_rows(
+        frozen_ids: &[u64],
+        prev_rows: &[PreparedRow],
+        live_procs: &[ProcessSnap],
+        whitelist: &BTreeSet<String>,
+        lang: Lang,
+    ) -> Vec<PreparedRow> {
+        let mut out = Vec::with_capacity(frozen_ids.len());
+        for (idx, &pid_u64) in frozen_ids.iter().enumerate() {
+            let pid = pid_u64 as u32;
+            if let Some(live) = live_procs.iter().find(|p| p.pid == pid) {
+                let wl_key = extract_process_whitelist_key(live);
+                let is_wl = !wl_key.is_empty() && whitelist.contains(&wl_key);
+                out.push(Self::prepare_process_row(live, is_wl, lang));
+            } else if let Some(prev) = prev_rows
+                .get(idx)
+                .filter(|r| r.entity_id == pid_u64)
+                .or_else(|| prev_rows.iter().find(|r| r.entity_id == pid_u64))
+            {
+                let idle_snap = ProcessSnap {
+                    pid,
+                    name: prev.raw_proc_name.clone(),
+                    exe_path: prev.raw_exe_path.clone(),
+                    cpu_pct: 0.0,
+                    disk_read_bps: 0,
+                    disk_write_bps: 0,
+                    net_conns: 0,
+                    remote_endpoints: String::new(),
+                };
+                let wl_key = extract_process_whitelist_key(&idle_snap);
+                let is_wl = !wl_key.is_empty() && whitelist.contains(&wl_key);
+                out.push(Self::prepare_process_row(&idle_snap, is_wl, lang));
+            }
+        }
+        out
     }
 
     unsafe fn refresh_ui(&self, force_table: bool) {
@@ -1850,13 +2387,24 @@ impl GuiState {
         let tab = self.active_tab.get();
         let lang = self.lang.get();
         let tick_num = self.timer_ticks.get();
-        let last_sig = self.table_meta.borrow().last_sig;
+        let (last_sig, pinned_opt) = {
+            let meta = self.table_meta.borrow();
+            (meta.last_sig, meta.pinned.clone())
+        };
+        let active_pin = pinned_opt.as_ref().filter(|p| p.tab == tab);
+        let prev_rows_for_freeze = if active_pin.is_some() {
+            self.table_meta.borrow().rows.clone()
+        } else {
+            Vec::new()
+        };
 
-        let (prev_paused, prev_counts, prev_filters) = {
+        let (prev_paused, prev_pinned, prev_counts, prev_wl_count, prev_filters) = {
             let prev = self.header_snap.borrow();
             (
                 prev.paused,
+                prev.is_pinned,
                 (prev.inputs_count, prev.spikes_count, prev.procs_count),
+                prev.whitelist_count,
                 (
                     prev.only_idle_filter,
                     prev.idle_threshold_secs,
@@ -1870,6 +2418,8 @@ impl GuiState {
             let only_idle = st.config.only_idle_filter;
             let idle_thresh = st.config.idle_threshold_secs;
             let log_moves = st.config.log_mouse_moves;
+            let wl_fp = whitelist_fingerprint(&st.whitelist);
+            let wl_count = st.whitelist.len();
 
             let inputs_matching = st
                 .inputs
@@ -1890,6 +2440,7 @@ impl GuiState {
 
             let snap = HeaderSnapshot {
                 paused,
+                is_pinned: active_pin.is_some(),
                 idle_secs,
                 sysmon_alive: st.sysmon_alive,
                 inputmon_alive: st.inputmon_alive,
@@ -1911,6 +2462,7 @@ impl GuiState {
                 inputs_count: inputs_matching,
                 spikes_count: spikes_matching,
                 procs_count,
+                whitelist_count: wl_count,
             };
 
             let new_sig = match tab {
@@ -1920,27 +2472,81 @@ impl GuiState {
                     oldest_id: st.inputs.back().map(|e| e.id).unwrap_or(0),
                     only_idle,
                     log_moves,
+                    wl_fp,
                 },
                 ViewTab::Spikes => ViewSignature::Spikes {
                     total_len: st.spikes.len(),
                     newest_id: st.spikes.front().map(|e| e.id).unwrap_or(0),
                     oldest_id: st.spikes.back().map(|e| e.id).unwrap_or(0),
                     only_idle,
+                    wl_fp,
                 },
                 ViewTab::Processes => {
                     let bucket = match last_sig {
-                        ViewSignature::Processes { sec_bucket }
+                        ViewSignature::Processes { sec_bucket, .. }
                             if !force_table && tick_num % 2 != 0 =>
                         {
                             sec_bucket
                         }
                         _ => tick_num / 2 + 1,
                     };
-                    ViewSignature::Processes { sec_bucket: bucket }
+                    ViewSignature::Processes {
+                        sec_bucket: bucket,
+                        wl_fp,
+                    }
                 }
             };
 
-            let rows = if force_table || new_sig != last_sig {
+            let rows = if let Some(pin) = active_pin {
+                match tab {
+                    ViewTab::Inputs => {
+                        if force_table {
+                            Some((
+                                new_sig,
+                                Self::build_frozen_input_rows(
+                                    &pin.frozen_row_ids,
+                                    &prev_rows_for_freeze,
+                                    &st.inputs,
+                                    lang,
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    ViewTab::Spikes => {
+                        if force_table {
+                            Some((
+                                new_sig,
+                                Self::build_frozen_spike_rows(
+                                    &pin.frozen_row_ids,
+                                    &prev_rows_for_freeze,
+                                    &st.spikes,
+                                    lang,
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    ViewTab::Processes => {
+                        if force_table || new_sig != last_sig {
+                            Some((
+                                new_sig,
+                                Self::build_frozen_process_rows(
+                                    &pin.frozen_row_ids,
+                                    &prev_rows_for_freeze,
+                                    &st.top_processes,
+                                    &st.whitelist,
+                                    lang,
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else if force_table || new_sig != last_sig {
                 let built: Vec<PreparedRow> = match tab {
                     ViewTab::Inputs => st
                         .inputs
@@ -1965,7 +2571,11 @@ impl GuiState {
                         .top_processes
                         .iter()
                         .take(MAX_DISPLAY_ROWS)
-                        .map(|p| Self::prepare_process_row(p, lang))
+                        .map(|p| {
+                            let wl_key = extract_process_whitelist_key(p);
+                            let is_wl = !wl_key.is_empty() && st.whitelist.contains(&wl_key);
+                            Self::prepare_process_row(p, is_wl, lang)
+                        })
                         .collect(),
                 };
                 Some((new_sig, built))
@@ -1981,6 +2591,8 @@ impl GuiState {
             new_snap.spikes_count,
             new_snap.procs_count,
         );
+        let new_wl_count = new_snap.whitelist_count;
+        let new_is_pinned = new_snap.is_pinned;
         let new_filters = (
             new_snap.only_idle_filter,
             new_snap.idle_threshold_secs,
@@ -2004,6 +2616,12 @@ impl GuiState {
 
         if force_table || paused != prev_paused {
             let _ = InvalidateRect(self.hwnd_btn_pause.get(), null(), 0);
+        }
+        if force_table || new_wl_count != prev_wl_count {
+            let _ = InvalidateRect(self.hwnd_btn_whitelist.get(), null(), 0);
+        }
+        if force_table || new_is_pinned != prev_pinned {
+            let _ = InvalidateRect(self.hwnd_btn_unpin.get(), null(), 0);
         }
         if force_table || new_filters != prev_filters {
             let _ = InvalidateRect(self.hwnd_chk_idle.get(), null(), 0);
@@ -2032,19 +2650,22 @@ impl GuiState {
             return;
         }
 
-        let (old_cells, selected_id) = {
+        let saved_top_before = SendMessageW(hwnd_lv, LVM_GETTOPINDEX, 0, 0) as i32;
+
+        let (old_cells, selected_id, is_pinned) = {
             let mut meta = self.table_meta.borrow_mut();
             let old = std::mem::take(&mut meta.cached_cells);
             meta.row_highlights = rows.iter().map(|r| r.highlight).collect();
             meta.row_ids = rows.iter().map(|r| r.entity_id).collect();
             meta.row_details = rows.iter().map(|r| r.detail_text.clone()).collect();
+            meta.rows = rows.clone();
             meta.last_sig = new_sig;
             if let Some(init_idx) = self.initial_select_row.take() {
                 if init_idx < meta.row_ids.len() {
                     meta.selected_id = Some(meta.row_ids[init_idx]);
                 }
             }
-            (old, meta.selected_id)
+            (old, meta.selected_id, meta.pinned.is_some())
         };
 
         let _ = SendMessageW(hwnd_lv, WM_SETREDRAW, 0, 0);
@@ -2059,11 +2680,11 @@ impl GuiState {
         }
 
         let mut new_cached_cells = Vec::with_capacity(new_len);
-        let mut matched_sel_row: Option<(usize, String)> = None;
+        let mut matched_sel_idx: Option<usize> = None;
 
         for (row_idx, row) in rows.into_iter().enumerate() {
             if Some(row.entity_id) == selected_id {
-                matched_sel_row = Some((row_idx, row.detail_text));
+                matched_sel_idx = Some(row_idx);
             }
 
             if row_idx >= old_len {
@@ -2110,7 +2731,8 @@ impl GuiState {
 
         self.table_meta.borrow_mut().cached_cells = new_cached_cells;
 
-        if let Some((sel_idx, detail)) = matched_sel_row {
+        if let Some(sel_idx) = matched_sel_idx {
+            self.suppress_itemchanged.set(true);
             for idx in 0..new_len {
                 let want_state = if idx == sel_idx {
                     LVIS_SELECTED | LVIS_FOCUSED
@@ -2141,8 +2763,27 @@ impl GuiState {
                     &lvi as *const LVITEMW as isize,
                 );
             }
-            if GetFocus() != self.hwnd_inspector.get() {
-                self.set_inspector_text(&detail);
+            self.suppress_itemchanged.set(false);
+
+            if GetFocus() != self.hwnd_inspector.get()
+                && get_tick_ms() >= self.inspector_override_until_ms.get()
+            {
+                let insp_opt = self
+                    .table_meta
+                    .borrow()
+                    .inspector_text_for_index(sel_idx, self.lang.get());
+                if let Some(detail) = insp_opt {
+                    self.set_inspector_text(&detail);
+                }
+            }
+        }
+
+        if is_pinned && old_len > 0 {
+            let cur_top = SendMessageW(hwnd_lv, LVM_GETTOPINDEX, 0, 0) as i32;
+            if cur_top != saved_top_before {
+                let row_h = self.scale(26).max(18);
+                let dy = (saved_top_before - cur_top) * row_h;
+                let _ = SendMessageW(hwnd_lv, LVM_SCROLL, 0, dy as isize);
             }
         }
 
@@ -2334,6 +2975,24 @@ impl GuiState {
             inner_right,
             &idle_str,
         );
+
+        if snap.is_pinned {
+            x_cursor += self.scale(14);
+            let pin_badge = match lang {
+                Lang::Pl => "📌 WIERSZ PRZYPIĘTY POD KURSOREM",
+                Lang::En => "📌 ROW PINNED UNDER CURSOR",
+            };
+            x_cursor = self.draw_text_segment(
+                hdc,
+                self.gdi.font_bold,
+                CLR_ACCENT_AMBER_TEXT,
+                x_cursor,
+                row1_top,
+                row1_bottom,
+                inner_right,
+                pin_badge,
+            );
+        }
 
         let sensors_str = format!(
             "SysMon: {} • InputMon: {}",
@@ -2864,6 +3523,72 @@ impl GuiState {
                 1
             }
 
+            IDC_BTN_WHITELIST => {
+                let label = match lang {
+                    Lang::Pl => format!("Biała lista ({})", snap.whitelist_count),
+                    Lang::En => format!("Whitelist ({})", snap.whitelist_count),
+                };
+                let has_items = snap.whitelist_count > 0;
+                let bg_br = if pressed {
+                    self.gdi.br_bg_btn_pressed
+                } else if has_items {
+                    self.gdi.br_bg_btn_whitelist_active
+                } else {
+                    self.gdi.br_bg_btn
+                };
+                let border_br = if has_items {
+                    self.gdi.br_accent_blue
+                } else {
+                    self.gdi.br_border_light
+                };
+                let text_clr = if has_items {
+                    CLR_ACCENT_CYAN_TEXT
+                } else {
+                    CLR_TEXT_PRIMARY
+                };
+
+                let _ = FillRect(hdc, &rc, bg_br);
+                let _ = FrameRect(hdc, &rc, border_br);
+                let _ = SelectObject(hdc, self.gdi.font_bold);
+                let _ = SetTextColor(hdc, text_clr);
+                let wide = to_wide(&label);
+                let mut text_rc = rc;
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                1
+            }
+
+            IDC_BTN_UNPIN => {
+                let label = match lang {
+                    Lang::Pl => "📌 Odepnij wiersz",
+                    Lang::En => "📌 Unpin row",
+                };
+                let bg_br = if pressed {
+                    self.gdi.br_bg_btn_pressed
+                } else {
+                    self.gdi.br_bg_btn_paused
+                };
+                let _ = FillRect(hdc, &rc, bg_br);
+                let _ = FrameRect(hdc, &rc, self.gdi.br_accent_amber);
+                let _ = SelectObject(hdc, self.gdi.font_bold);
+                let _ = SetTextColor(hdc, CLR_ACCENT_AMBER_TEXT);
+                let wide = to_wide(label);
+                let mut text_rc = rc;
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                1
+            }
+
             IDC_CHK_IDLE | IDC_CHK_MOVES => {
                 let (checked, label) = if id == IDC_CHK_IDLE {
                     (
@@ -3098,15 +3823,23 @@ impl GuiState {
                             .copied()
                             .unwrap_or(RowHighlight::Normal);
                         let cells = meta.cached_cells.get(row_idx).cloned().unwrap_or_default();
-                        Some((hl, cells))
+                        let row_eid = meta.row_ids[row_idx];
+                        let is_pinned_row = meta
+                            .pinned
+                            .as_ref()
+                            .map(|p| p.tab == tab && (p.visual_row_index == row_idx || p.entity_id == row_eid))
+                            .unwrap_or(false);
+                        Some((hl, cells, is_pinned_row))
                     }
                 };
-                let Some((hl, cells)) = row_data else {
+                let Some((hl, cells, is_pinned_row)) = row_data else {
                     return 0;
                 };
 
-                let selected = (dis.item_state & ODS_SELECTED) != 0;
-                let bg_br = if selected {
+                let selected = (dis.item_state & ODS_SELECTED) != 0 || is_pinned_row;
+                let bg_br = if is_pinned_row {
+                    self.gdi.br_row_pinned
+                } else if selected {
                     self.gdi.br_row_selected
                 } else {
                     match hl {
@@ -3124,31 +3857,49 @@ impl GuiState {
                         RowHighlight::SpikeDisk => self.gdi.br_row_spike_disk,
                         RowHighlight::SpikeNet => self.gdi.br_row_spike_net,
                         RowHighlight::ProcessHot => self.gdi.br_row_proc_hot,
+                        RowHighlight::ProcessWhitelisted => self.gdi.br_row_whitelist,
                     }
                 };
                 let _ = FillRect(hdc, &rc, bg_br);
 
-                let accent_br = match hl {
-                    RowHighlight::Normal => None,
-                    RowHighlight::TouchOrBottomIdle => Some(self.gdi.br_accent_red),
-                    RowHighlight::BottomZone => Some(self.gdi.br_accent_amber),
-                    RowHighlight::SoftwareInjected => Some(self.gdi.br_accent_purple),
-                    RowHighlight::SpikeCpu => Some(self.gdi.br_accent_blue),
-                    RowHighlight::SpikeDisk => Some(self.gdi.br_accent_green),
-                    RowHighlight::SpikeNet => Some(self.gdi.br_accent_amber),
-                    RowHighlight::ProcessHot => Some(self.gdi.br_accent_blue_hot),
+                let accent_br = if is_pinned_row {
+                    Some(self.gdi.br_accent_amber)
+                } else {
+                    match hl {
+                        RowHighlight::Normal => None,
+                        RowHighlight::TouchOrBottomIdle => Some(self.gdi.br_accent_red),
+                        RowHighlight::BottomZone => Some(self.gdi.br_accent_amber),
+                        RowHighlight::SoftwareInjected => Some(self.gdi.br_accent_purple),
+                        RowHighlight::SpikeCpu => Some(self.gdi.br_accent_blue),
+                        RowHighlight::SpikeDisk => Some(self.gdi.br_accent_green),
+                        RowHighlight::SpikeNet => Some(self.gdi.br_accent_amber),
+                        RowHighlight::ProcessHot => Some(self.gdi.br_accent_blue_hot),
+                        RowHighlight::ProcessWhitelisted => Some(self.gdi.br_border_light),
+                    }
                 };
                 if let Some(abr) = accent_br {
+                    let bar_w = if is_pinned_row {
+                        self.scale(4)
+                    } else {
+                        self.scale(3)
+                    };
                     let bar_rc = RECT {
                         left: rc.left,
                         top: rc.top,
-                        right: (rc.left + self.scale(3)).min(rc.right),
+                        right: (rc.left + bar_w).min(rc.right),
                         bottom: rc.bottom,
                     };
                     let _ = FillRect(hdc, &bar_rc, abr);
                 }
 
-                let old_pen = if selected {
+                let old_pen = if is_pinned_row {
+                    let p = SelectObject(hdc, self.gdi.pen_row_pinned_edge);
+                    let _ = MoveToEx(hdc, rc.left, rc.top, null_mut());
+                    let _ = LineTo(hdc, rc.right, rc.top);
+                    let _ = MoveToEx(hdc, rc.left, rc.bottom - 1, null_mut());
+                    let _ = LineTo(hdc, rc.right, rc.bottom - 1);
+                    p
+                } else if selected {
                     let p = SelectObject(hdc, self.gdi.pen_row_selected_edge);
                     let _ = MoveToEx(hdc, rc.left, rc.top, null_mut());
                     let _ = LineTo(hdc, rc.right, rc.top);
@@ -3216,6 +3967,14 @@ impl GuiState {
                         }
                         (ViewTab::Spikes, 2) => (self.gdi.font_bold, hl.semantic_text_color()),
                         (ViewTab::Spikes, 3) => (self.gdi.font_bold, CLR_TEXT_PRIMARY),
+                        (ViewTab::Processes, 1) if hl == RowHighlight::ProcessWhitelisted => (
+                            self.gdi.font_ui,
+                            if selected {
+                                CLR_ACCENT_AMBER_TEXT
+                            } else {
+                                CLR_ROW_WHITELIST_FG
+                            },
+                        ),
                         (ViewTab::Processes, 1) if hl == RowHighlight::ProcessHot => {
                             (self.gdi.font_bold, CLR_TEXT_PRIMARY)
                         }
@@ -3240,7 +3999,12 @@ impl GuiState {
                         right: cell_right,
                         bottom: rc.bottom - 1,
                     };
-                    let wide = to_wide(text);
+                    let display_cell_str = if is_pinned_row && col_idx == 0 {
+                        format!("📌 {}", text)
+                    } else {
+                        text.clone()
+                    };
+                    let wide = to_wide(&display_cell_str);
                     let _ = DrawTextW(
                         hdc,
                         wide.as_ptr(),
@@ -3264,12 +4028,17 @@ impl GuiState {
         match id {
             IDC_BTN_ARM => {
                 self.ctx.reset_and_arm(get_tick_ms());
-                self.table_meta.borrow_mut().selected_id = None;
+                {
+                    let mut meta = self.table_meta.borrow_mut();
+                    meta.selected_id = None;
+                    meta.pinned = None;
+                }
+                self.layout_children();
                 let msg = match self.lang.get() {
                     Lang::Pl => "Liczniki i logi zostały wyczyszczone. Komputer uzbrojony — pozostaw go w bezczynności bez dotykania myszy i ekranu.",
                     Lang::En => "Counters and logs cleared. PC armed — leave it idle without touching the mouse or screen.",
                 };
-                self.set_inspector_text(msg);
+                self.set_inspector_feedback(msg);
                 self.refresh_ui(true);
             }
             IDC_BTN_PAUSE => {
@@ -3280,11 +4049,19 @@ impl GuiState {
             IDC_BTN_SAVE => {
                 self.save_report_dialog();
             }
+            IDC_BTN_WHITELIST => {
+                self.show_whitelist_toolbar_menu();
+            }
+            IDC_BTN_UNPIN => {
+                self.unpin_and_resume(false);
+            }
             IDC_CHK_IDLE => {
                 {
                     let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.config.only_idle_filter = !st.config.only_idle_filter;
                 }
+                self.table_meta.borrow_mut().pinned = None;
+                self.layout_children();
                 self.refresh_ui(true);
             }
             IDC_CHK_MOVES => {
@@ -3292,6 +4069,8 @@ impl GuiState {
                     let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.config.log_mouse_moves = !st.config.log_mouse_moves;
                 }
+                self.table_meta.borrow_mut().pinned = None;
+                self.layout_children();
                 self.refresh_ui(true);
             }
             IDC_TAB_INPUTS => self.switch_tab(ViewTab::Inputs),
@@ -3325,6 +4104,8 @@ impl GuiState {
         let _ = InvalidateRect(self.hwnd_btn_arm.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_pause.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_save.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_whitelist.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_unpin.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_chk_idle.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_chk_moves.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
@@ -3339,13 +4120,476 @@ impl GuiState {
             return;
         }
         self.active_tab.set(tab);
-        self.table_meta.borrow_mut().selected_id = None;
+        {
+            let mut meta = self.table_meta.borrow_mut();
+            meta.selected_id = None;
+            meta.pinned = None;
+        }
+        self.inspector_override_until_ms.set(0);
+        self.layout_children();
         self.set_inspector_text(Self::default_inspector_prompt(self.lang.get()));
         self.rebuild_listview_columns();
         self.refresh_ui(true);
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+    }
+
+    unsafe fn hittest_listview_row(&self, client_pt: POINT) -> Option<usize> {
+        let hwnd_lv = self.hwnd_list.get();
+        if hwnd_lv.is_null() {
+            return None;
+        }
+        let mut hti = LVHITTESTINFO {
+            pt: client_pt,
+            flags: 0,
+            i_item: -1,
+            i_sub_item: -1,
+            i_group: 0,
+        };
+        let item = SendMessageW(
+            hwnd_lv,
+            LVM_HITTEST,
+            0,
+            &mut hti as *mut LVHITTESTINFO as isize,
+        ) as i32;
+        let resolved = if item >= 0 { item } else { hti.i_item };
+        if resolved >= 0 {
+            let idx = resolved as usize;
+            if idx < self.table_meta.borrow().row_ids.len() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    unsafe fn select_single_listview_row(&self, target_idx: usize) {
+        let hwnd_lv = self.hwnd_list.get();
+        if hwnd_lv.is_null() {
+            return;
+        }
+        let total = self.table_meta.borrow().row_ids.len();
+        self.suppress_itemchanged.set(true);
+        for idx in 0..total {
+            let want = if idx == target_idx {
+                LVIS_SELECTED | LVIS_FOCUSED
+            } else {
+                0
+            };
+            let lvi = LVITEMW {
+                mask: LVIF_STATE,
+                i_item: idx as i32,
+                i_sub_item: 0,
+                state: want,
+                state_mask: LVIS_SELECTED | LVIS_FOCUSED,
+                psz_text: null_mut(),
+                cch_text_max: 0,
+                i_image: 0,
+                l_param: 0,
+                i_indent: 0,
+                i_group_id: 0,
+                c_columns: 0,
+                pu_columns: null_mut(),
+                pi_col_fmt: null_mut(),
+                i_group: 0,
+            };
+            let _ = SendMessageW(
+                hwnd_lv,
+                LVM_SETITEMSTATE,
+                idx,
+                &lvi as *const LVITEMW as isize,
+            );
+        }
+        self.suppress_itemchanged.set(false);
+    }
+
+    unsafe fn pin_row_at_index(&self, idx: usize) -> bool {
+        let hwnd_lv = self.hwnd_list.get();
+        let top_idx = if !hwnd_lv.is_null() {
+            SendMessageW(hwnd_lv, LVM_GETTOPINDEX, 0, 0) as i32
+        } else {
+            0
+        };
+        let lang = self.lang.get();
+        let tab = self.active_tab.get();
+
+        let (was_pinned, insp_opt) = {
+            let mut meta = self.table_meta.borrow_mut();
+            if idx >= meta.row_ids.len() {
+                return false;
+            }
+            let was = meta.pinned.is_some();
+            let eid = meta.row_ids[idx];
+            let frozen_ids = meta.row_ids.clone();
+            meta.selected_id = Some(eid);
+            meta.pinned = Some(PinnedRowState {
+                tab,
+                entity_id: eid,
+                visual_row_index: idx,
+                top_index: top_idx,
+                frozen_row_ids: frozen_ids,
+            });
+            (was, meta.inspector_text_for_index(idx, lang))
+        };
+
+        self.inspector_override_until_ms.set(0);
+        if let Some(detail) = insp_opt {
+            self.set_inspector_text(&detail);
+        }
+        self.header_snap.borrow_mut().is_pinned = true;
+        if !was_pinned {
+            self.layout_children();
+        }
+        let _ = InvalidateRect(self.hwnd_btn_unpin.get(), null(), 0);
+        let _ = InvalidateRect(hwnd_lv, null(), 0);
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_null() {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let hdr_rc = RECT {
+                left: 0,
+                top: 0,
+                right: rc.right,
+                bottom: self.header_height(),
+            };
+            let _ = InvalidateRect(hwnd, &hdr_rc, 0);
+            let tab_bar_rc = RECT {
+                left: 0,
+                top: self.header_height() + self.toolbar_height(),
+                right: rc.right,
+                bottom: self.header_height() + self.toolbar_height() + self.tab_row_height() + 4,
+            };
+            let _ = InvalidateRect(hwnd, &tab_bar_rc, 0);
+        }
+        true
+    }
+
+    unsafe fn unpin_and_resume(&self, clear_selection: bool) {
+        let had_pin = {
+            let mut meta = self.table_meta.borrow_mut();
+            let had = meta.pinned.take().is_some();
+            if clear_selection {
+                meta.selected_id = None;
+            }
+            meta.last_sig = ViewSignature::Empty;
+            had
+        };
+
+        if clear_selection {
+            let hwnd_lv = self.hwnd_list.get();
+            if !hwnd_lv.is_null() {
+                let total = self.table_meta.borrow().row_ids.len();
+                self.suppress_itemchanged.set(true);
+                for idx in 0..total {
+                    let lvi = LVITEMW {
+                        mask: LVIF_STATE,
+                        i_item: idx as i32,
+                        i_sub_item: 0,
+                        state: 0,
+                        state_mask: LVIS_SELECTED | LVIS_FOCUSED,
+                        psz_text: null_mut(),
+                        cch_text_max: 0,
+                        i_image: 0,
+                        l_param: 0,
+                        i_indent: 0,
+                        i_group_id: 0,
+                        c_columns: 0,
+                        pu_columns: null_mut(),
+                        pi_col_fmt: null_mut(),
+                        i_group: 0,
+                    };
+                    let _ = SendMessageW(
+                        hwnd_lv,
+                        LVM_SETITEMSTATE,
+                        idx,
+                        &lvi as *const LVITEMW as isize,
+                    );
+                }
+                self.suppress_itemchanged.set(false);
+            }
+        }
+
+        self.header_snap.borrow_mut().is_pinned = false;
+        self.layout_children();
+        self.refresh_ui(true);
+
+        if had_pin {
+            let msg = match self.lang.get() {
+                Lang::Pl => "Odpięto wiersz — wznowiono automatyczne odświeżanie listy na żywo.",
+                Lang::En => "Row unpinned — live list updates resumed.",
+            };
+            self.set_inspector_feedback(msg);
+        } else if clear_selection {
+            self.inspector_override_until_ms.set(0);
+            self.set_inspector_text(Self::default_inspector_prompt(self.lang.get()));
+        }
+
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_null() {
+            let _ = InvalidateRect(hwnd, null(), 0);
+        }
+    }
+
+    unsafe fn show_row_context_menu(&self, row_idx: usize, screen_x: i32, screen_y: i32) {
+        let lang = self.lang.get();
+        let (row_opt, is_pinned) = {
+            let meta = self.table_meta.borrow();
+            (meta.rows.get(row_idx).cloned(), meta.pinned.is_some())
+        };
+        let Some(row) = row_opt else {
+            return;
+        };
+
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+
+        let full_row_str = format_full_row_clipboard(&row.cells);
+        let copy_full_lbl = to_wide(match lang {
+            Lang::Pl => "Kopiuj cały wiersz",
+            Lang::En => "Copy full row",
+        });
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_COPY_FULL_ROW, copy_full_lbl.as_ptr());
+
+        if !row.copy_fields.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            for (idx, (field_name, field_val)) in row.copy_fields.iter().enumerate() {
+                if field_val.is_empty() {
+                    continue;
+                }
+                let lbl = format_copy_field_menu_label(lang, field_name, field_val);
+                let wide_lbl = to_wide(&lbl);
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    CMD_COPY_FIELD_BASE + idx,
+                    wide_lbl.as_ptr(),
+                );
+            }
+        }
+
+        let currently_whitelisted = if !row.whitelist_key.is_empty() {
+            let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.is_whitelisted(&row.whitelist_key)
+        } else {
+            false
+        };
+
+        if !row.whitelist_key.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            let key_esc = escape_menu_ampersands(&row.whitelist_key);
+            let wl_label = match (currently_whitelisted, lang) {
+                (false, Lang::Pl) => {
+                    format!("Dodaj \"{}\" do białej listy (ignoruj)", key_esc)
+                }
+                (false, Lang::En) => format!("Add \"{}\" to whitelist (ignore)", key_esc),
+                (true, Lang::Pl) => format!("Usuń \"{}\" z białej listy", key_esc),
+                (true, Lang::En) => format!("Remove \"{}\" from whitelist", key_esc),
+            };
+            let wide_wl = to_wide(&wl_label);
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_WHITELIST, wide_wl.as_ptr());
+        }
+
+        if is_pinned {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            let unpin_lbl = to_wide(match lang {
+                Lang::Pl => "Odepnij wiersz (wznów listę)",
+                Lang::En => "Unpin row (resume list)",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_UNPIN_ROW, unpin_lbl.as_ptr());
+        }
+
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            screen_x,
+            screen_y,
+            self.hwnd.get(),
+            null(),
+        ) as usize;
+        let _ = DestroyMenu(hmenu);
+
+        if cmd == 0 {
+            return;
+        }
+
+        if cmd == CMD_COPY_FULL_ROW {
+            if copy_text_to_clipboard(self.hwnd.get(), &full_row_str) {
+                let preview = truncate_menu_preview(&full_row_str, 96);
+                let msg = match lang {
+                    Lang::Pl => format!("✓ Skopiowano cały wiersz do schowka: {}", preview),
+                    Lang::En => format!("✓ Copied full row to clipboard: {}", preview),
+                };
+                self.set_inspector_feedback(&msg);
+            }
+        } else if cmd >= CMD_COPY_FIELD_BASE
+            && (cmd - CMD_COPY_FIELD_BASE) < row.copy_fields.len()
+        {
+            let (field_name, field_val) = &row.copy_fields[cmd - CMD_COPY_FIELD_BASE];
+            if copy_text_to_clipboard(self.hwnd.get(), field_val) {
+                let msg = match lang {
+                    Lang::Pl => format!("✓ Skopiowano do schowka [{}]: {}", field_name, field_val),
+                    Lang::En => format!("✓ Copied to clipboard [{}]: {}", field_name, field_val),
+                };
+                self.set_inspector_feedback(&msg);
+            }
+        } else if cmd == CMD_TOGGLE_WHITELIST && !row.whitelist_key.is_empty() {
+            let persist = !self.preview_mode;
+            if currently_whitelisted {
+                self.ctx
+                    .remove_process_from_whitelist(&row.whitelist_key, persist);
+                self.refresh_ui(true);
+                let msg = match lang {
+                    Lang::Pl => format!(
+                        "Usunięto proces \"{}\" z białej listy — monitorowanie wznowione.",
+                        row.whitelist_key
+                    ),
+                    Lang::En => format!(
+                        "Removed \"{}\" from whitelist — monitoring resumed.",
+                        row.whitelist_key
+                    ),
+                };
+                self.set_inspector_feedback(&msg);
+            } else {
+                self.ctx
+                    .add_process_to_whitelist(&row.whitelist_key, persist);
+                if self.active_tab.get() == ViewTab::Spikes {
+                    self.table_meta.borrow_mut().pinned = None;
+                    self.layout_children();
+                }
+                self.refresh_ui(true);
+                let msg = match lang {
+                    Lang::Pl => format!(
+                        "Dodano \"{}\" do białej listy (skoki zasobów i ostrzeżenia ignorowane).",
+                        row.whitelist_key
+                    ),
+                    Lang::En => format!(
+                        "Added \"{}\" to whitelist (resource spikes & warnings ignored).",
+                        row.whitelist_key
+                    ),
+                };
+                self.set_inspector_feedback(&msg);
+            }
+        } else if cmd == CMD_UNPIN_ROW {
+            self.unpin_and_resume(false);
+        }
+    }
+
+    unsafe fn show_empty_area_context_menu(&self, screen_x: i32, screen_y: i32) {
+        if self.table_meta.borrow().pinned.is_none() {
+            return;
+        }
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+        let unpin_lbl = to_wide(match self.lang.get() {
+            Lang::Pl => "Odepnij wiersz (wznów listę)",
+            Lang::En => "Unpin row (resume list)",
+        });
+        let _ = AppendMenuW(hmenu, MF_STRING, CMD_UNPIN_ROW, unpin_lbl.as_ptr());
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            screen_x,
+            screen_y,
+            self.hwnd.get(),
+            null(),
+        ) as usize;
+        let _ = DestroyMenu(hmenu);
+        if cmd == CMD_UNPIN_ROW {
+            self.unpin_and_resume(true);
+        }
+    }
+
+    unsafe fn show_whitelist_toolbar_menu(&self) {
+        let lang = self.lang.get();
+        let entries: Vec<String> = {
+            let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.whitelist.iter().cloned().collect()
+        };
+
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+
+        if entries.is_empty() {
+            let empty_hint = to_wide(match lang {
+                Lang::Pl => {
+                    "Biała lista jest pusta (kliknij PPM na dowolny wiersz, aby dodać proces)"
+                }
+                Lang::En => {
+                    "Whitelist is empty (right-click any table row to ignore a process)"
+                }
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED | MF_DISABLED, 0, empty_hint.as_ptr());
+        } else {
+            for (idx, proc_key) in entries.iter().take(250).enumerate() {
+                let esc = escape_menu_ampersands(proc_key);
+                let lbl = match lang {
+                    Lang::Pl => format!("✕ Usuń: {}", esc),
+                    Lang::En => format!("✕ Remove: {}", esc),
+                };
+                let wide = to_wide(&lbl);
+                let _ = AppendMenuW(hmenu, MF_STRING, CMD_WL_REMOVE_BASE + idx, wide.as_ptr());
+            }
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            let clear_lbl = match lang {
+                Lang::Pl => format!("Wyczyść całą białą listę ({})", entries.len()),
+                Lang::En => format!("Clear entire whitelist ({})", entries.len()),
+            };
+            let wide_clear = to_wide(&clear_lbl);
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_WL_CLEAR_ALL, wide_clear.as_ptr());
+        }
+
+        let mut btn_rc = RECT::default();
+        let (mx, my) = if !self.hwnd_btn_whitelist.get().is_null()
+            && GetWindowRect(
+                self.hwnd_btn_whitelist.get(),
+                &mut btn_rc as *mut RECT as *mut c_void,
+            ) != 0
+        {
+            (btn_rc.left, btn_rc.bottom + 2)
+        } else {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt as *mut POINT as *mut c_void);
+            (pt.x, pt.y)
+        };
+
+        let cmd = TrackPopupMenuEx(
+            hmenu,
+            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            mx,
+            my,
+            self.hwnd.get(),
+            null(),
+        ) as usize;
+        let _ = DestroyMenu(hmenu);
+
+        if cmd == 0 {
+            return;
+        }
+        let persist = !self.preview_mode;
+        if cmd == CMD_WL_CLEAR_ALL {
+            self.ctx.clear_whitelist(persist);
+            self.refresh_ui(true);
+            let msg = match lang {
+                Lang::Pl => "Wyczyszczono całą białą listę procesów.",
+                Lang::En => "Cleared the entire process whitelist.",
+            };
+            self.set_inspector_feedback(msg);
+        } else if cmd >= CMD_WL_REMOVE_BASE && (cmd - CMD_WL_REMOVE_BASE) < entries.len() {
+            let target = &entries[cmd - CMD_WL_REMOVE_BASE];
+            self.ctx.remove_process_from_whitelist(target, persist);
+            self.refresh_ui(true);
+            let msg = match lang {
+                Lang::Pl => format!("Usunięto z białej listy: {}", target),
+                Lang::En => format!("Removed from whitelist: {}", target),
+            };
+            self.set_inspector_feedback(&msg);
+        }
     }
 
     unsafe fn on_listview_notify(&self, l_param: LPARAM) -> LRESULT {
@@ -3412,41 +4656,82 @@ impl GuiState {
                 }
             }
             LVN_ITEMCHANGED => {
+                if self.suppress_itemchanged.get() {
+                    return 0;
+                }
                 let nmlv = &*(l_param as *const NMLISTVIEW);
                 if nmlv.i_item >= 0
                     && (nmlv.u_changed & LVIF_STATE) != 0
                     && (nmlv.u_new_state & LVIS_SELECTED) != 0
                 {
                     let idx = nmlv.i_item as usize;
+                    let lang = self.lang.get();
                     let detail_opt = {
                         let mut meta = self.table_meta.borrow_mut();
                         if let Some(&eid) = meta.row_ids.get(idx) {
                             meta.selected_id = Some(eid);
                         }
-                        meta.row_details.get(idx).cloned()
+                        meta.inspector_text_for_index(idx, lang)
                     };
                     if let Some(detail) = detail_opt {
-                        self.set_inspector_text(&detail);
+                        if get_tick_ms() >= self.inspector_override_until_ms.get() {
+                            self.set_inspector_text(&detail);
+                        }
                     }
                 }
                 0
             }
-            NM_CLICK => {
+            NM_CLICK | NM_DBLCLK => {
                 let nmia = &*(l_param as *const NMITEMACTIVATE);
-                if nmia.i_item >= 0 {
-                    let idx = nmia.i_item as usize;
-                    let detail_opt = {
-                        let mut meta = self.table_meta.borrow_mut();
-                        if let Some(&eid) = meta.row_ids.get(idx) {
-                            meta.selected_id = Some(eid);
-                        }
-                        meta.row_details.get(idx).cloned()
-                    };
-                    if let Some(detail) = detail_opt {
-                        self.set_inspector_text(&detail);
+                let hit_idx = if nmia.i_item >= 0 {
+                    let i = nmia.i_item as usize;
+                    if i < self.table_meta.borrow().row_ids.len() {
+                        Some(i)
+                    } else {
+                        None
                     }
+                } else {
+                    self.hittest_listview_row(nmia.pt_action)
+                };
+
+                if let Some(idx) = hit_idx {
+                    self.select_single_listview_row(idx);
+                    let _ = self.pin_row_at_index(idx);
+                } else {
+                    self.unpin_and_resume(true);
                 }
                 0
+            }
+            NM_RCLICK => {
+                let nmia = &*(l_param as *const NMITEMACTIVATE);
+                self.last_rclick_tick_ms.set(get_tick_ms());
+                let hit_idx = if nmia.i_item >= 0 {
+                    let i = nmia.i_item as usize;
+                    if i < self.table_meta.borrow().row_ids.len() {
+                        Some(i)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.hittest_listview_row(nmia.pt_action)
+                };
+
+                let mut screen_pt = nmia.pt_action;
+                let hwnd_lv = self.hwnd_list.get();
+                if !hwnd_lv.is_null() {
+                    let _ = ClientToScreen(hwnd_lv, &mut screen_pt as *mut POINT as *mut c_void);
+                } else {
+                    let _ = GetCursorPos(&mut screen_pt as *mut POINT as *mut c_void);
+                }
+
+                if let Some(idx) = hit_idx {
+                    self.select_single_listview_row(idx);
+                    let _ = self.pin_row_at_index(idx);
+                    self.show_row_context_menu(idx, screen_pt.x, screen_pt.y);
+                } else {
+                    self.show_empty_area_context_menu(screen_pt.x, screen_pt.y);
+                }
+                1
             }
             _ => 0,
         }
@@ -3810,6 +5095,50 @@ unsafe extern "system" fn main_wnd_proc(
             0
         }
 
+        WM_CONTEXTMENU => {
+            let target_hwnd = w_param as HWND;
+            let hwnd_lv = state.hwnd_list.get();
+            if !hwnd_lv.is_null()
+                && target_hwnd == hwnd_lv
+                && get_tick_ms().saturating_sub(state.last_rclick_tick_ms.get()) > 150
+            {
+                let raw_x = (l_param & 0xFFFF) as i16 as i32;
+                let raw_y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                let mut screen_pt = if raw_x == -1 && raw_y == -1 {
+                    let mut p = POINT::default();
+                    let _ = GetCursorPos(&mut p as *mut POINT as *mut c_void);
+                    p
+                } else {
+                    POINT { x: raw_x, y: raw_y }
+                };
+
+                let mut client_pt = screen_pt;
+                let _ = ScreenToClient(hwnd_lv, &mut client_pt as *mut POINT as *mut c_void);
+                let hit_idx = state.hittest_listview_row(client_pt).or_else(|| {
+                    let meta = state.table_meta.borrow();
+                    let sel_id = meta.selected_id?;
+                    meta.row_ids.iter().position(|&id| id == sel_id)
+                });
+
+                if let Some(idx) = hit_idx {
+                    if raw_x == -1 && raw_y == -1 {
+                        let mut lv_rc = RECT::default();
+                        if GetWindowRect(hwnd_lv, &mut lv_rc as *mut RECT as *mut c_void) != 0 {
+                            screen_pt.x = lv_rc.left + state.scale(48);
+                            screen_pt.y = lv_rc.top + state.scale(36);
+                        }
+                    }
+                    state.select_single_listview_row(idx);
+                    let _ = state.pin_row_at_index(idx);
+                    state.show_row_context_menu(idx, screen_pt.x, screen_pt.y);
+                } else {
+                    state.show_empty_area_context_menu(screen_pt.x, screen_pt.y);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
+
         WM_NOTIFY => {
             if l_param != 0 {
                 let nmhdr = &*(l_param as *const NMHDR);
@@ -3905,6 +5234,8 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             hwnd_btn_arm: Cell::new(null_mut()),
             hwnd_btn_pause: Cell::new(null_mut()),
             hwnd_btn_save: Cell::new(null_mut()),
+            hwnd_btn_whitelist: Cell::new(null_mut()),
+            hwnd_btn_unpin: Cell::new(null_mut()),
             hwnd_chk_idle: Cell::new(null_mut()),
             hwnd_chk_moves: Cell::new(null_mut()),
             hwnd_tab_inputs: Cell::new(null_mut()),
@@ -3919,6 +5250,9 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             active_tab: Cell::new(opts.initial_tab),
             lang: Cell::new(opts.initial_lang),
             initial_select_row: Cell::new(opts.initial_select_row),
+            suppress_itemchanged: Cell::new(false),
+            last_rclick_tick_ms: Cell::new(0),
+            inspector_override_until_ms: Cell::new(0),
             preview_mode: opts.preview_mode,
             preview_idle_secs,
             start_tick_ms: now_tick,
@@ -4103,5 +5437,193 @@ mod tests {
         // Large width without overflow
         let wide = fit_column_widths(3840, &mins, &weights);
         assert_eq!(wide.iter().sum::<i32>(), 3840);
+    }
+
+    #[test]
+    fn test_clipboard_and_menu_preview_formatting() {
+        assert_eq!(std::mem::size_of::<LVHITTESTINFO>(), 24);
+
+        let cells = vec![
+            "12:30:01.500".to_string(),
+            "45s".to_string(),
+            "Klik LPM".to_string(),
+            "DOTYK (Ekran)".to_string(),
+        ];
+        assert_eq!(
+            format_full_row_clipboard(&cells),
+            "12:30:01.500 | 45s | Klik LPM | DOTYK (Ekran)"
+        );
+
+        let long_path = r"C:\Windows\System32\DriverStore\FileRepository\LongVendorFolder\explorer.exe";
+        let preview = truncate_menu_preview(long_path, 38);
+        assert!(preview.starts_with(r"C:\Windows\"));
+        assert!(preview.ends_with(r"\explorer.exe"));
+        assert!(preview.contains("..."));
+
+        // Verify Win32 menu '&' accelerator escaping (e.g. VID_27C6&PID_011A -> &&)
+        let menu_pl = format_copy_field_menu_label(Lang::Pl, "Źródło", "HID#VID_27C6&PID_011A");
+        assert_eq!(menu_pl, "Kopiuj: Źródło (HID#VID_27C6&&PID_011A)");
+        let menu_en = format_copy_field_menu_label(Lang::En, "Origin", "HID#VID_27C6&PID_011A");
+        assert_eq!(menu_en, "Copy: Origin (HID#VID_27C6&&PID_011A)");
+    }
+
+    #[test]
+    fn test_whitelist_process_extraction_across_tabs() {
+        let injected_ev = MouseInputEvent {
+            id: 10,
+            timestamp_str: "14:00:00.000".to_string(),
+            idle_secs_before: 60,
+            kind: InputEventKind::LeftDown,
+            x: 320,
+            y: 900,
+            is_bottom_zone: true,
+            screen_zone: "DÓŁ EKRANU (90%)".to_string(),
+            origin: InputOrigin::SoftwareInjected {
+                lower_il: false,
+                suspect_processes: "4321 AutoClicker.exe (12.4%), 900 helper.exe (1.0%)".to_string(),
+            },
+            target_process: "explorer.exe".to_string(),
+            target_window: "Pasek zadań".to_string(),
+            foreground_process: "explorer.exe".to_string(),
+        };
+        assert_eq!(extract_input_whitelist_key(&injected_ev), "autoclicker.exe");
+
+        let touch_ev = MouseInputEvent {
+            origin: InputOrigin::TouchScreen {
+                contact_id: 0,
+                device_name: "HID#Touch".to_string(),
+            },
+            target_process: r"C:\Windows\explorer.exe".to_string(),
+            ..injected_ev
+        };
+        assert_eq!(extract_input_whitelist_key(&touch_ev), "explorer.exe");
+
+        let spike = SpikeEvent {
+            id: 20,
+            timestamp_str: "14:01:00.000".to_string(),
+            idle_secs: 75,
+            kind: SpikeKind::Cpu,
+            pid: 5120,
+            process_name: "VendorUpdater.exe".to_string(),
+            exe_path: r"C:\Program Files\VendorApp\VendorUpdater.exe".to_string(),
+            value_summary: "CPU: 42.0%".to_string(),
+            details: "skok".to_string(),
+            value_summary_en: "CPU: 42.0%".to_string(),
+            details_en: "spike".to_string(),
+            magnitude: 42.0,
+        };
+        assert_eq!(extract_spike_whitelist_key(&spike), "vendorupdater.exe");
+
+        let sys_net_spike = SpikeEvent {
+            process_name: "System / Stos sieciowy".to_string(),
+            exe_path: String::new(),
+            ..spike
+        };
+        assert_eq!(extract_spike_whitelist_key(&sys_net_spike), "");
+    }
+
+    #[test]
+    fn test_pinned_process_row_freezing_and_in_place_updates() {
+        let initial_procs = vec![
+            ProcessSnap {
+                pid: 100,
+                name: "alpha.exe".to_string(),
+                exe_path: r"C:\Program Files\Alpha\alpha.exe".to_string(),
+                cpu_pct: 22.0,
+                disk_read_bps: 1024,
+                disk_write_bps: 0,
+                net_conns: 1,
+                remote_endpoints: "93.184.216.34:443".to_string(),
+            },
+            ProcessSnap {
+                pid: 200,
+                name: "pinned_target.exe".to_string(),
+                exe_path: r"C:\Program Files\Target\pinned_target.exe".to_string(),
+                cpu_pct: 15.0,
+                disk_read_bps: 0,
+                disk_write_bps: 4096,
+                net_conns: 0,
+                remote_endpoints: String::new(),
+            },
+            ProcessSnap {
+                pid: 300,
+                name: "gamma.exe".to_string(),
+                exe_path: r"C:\Windows\System32\gamma.exe".to_string(),
+                cpu_pct: 4.0,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_conns: 0,
+                remote_endpoints: String::new(),
+            },
+        ];
+
+        let mut wl = BTreeSet::new();
+        let prev_rows: Vec<PreparedRow> = initial_procs
+            .iter()
+            .map(|p| GuiState::prepare_process_row(p, false, Lang::Pl))
+            .collect();
+        let frozen_ids: Vec<u64> = vec![100, 200, 300];
+
+        // Next tick: gamma surges to 80% (sorted 1st in live_procs), a brand-new PID 999 appears,
+        // pinned_target (PID 200) drops out of top_processes completely AND gets whitelisted!
+        wl.insert("pinned_target.exe".to_string());
+        let next_live_procs = vec![
+            ProcessSnap {
+                pid: 999,
+                name: "newcomer.exe".to_string(),
+                exe_path: String::new(),
+                cpu_pct: 95.0,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_conns: 0,
+                remote_endpoints: String::new(),
+            },
+            ProcessSnap {
+                pid: 300,
+                name: "gamma.exe".to_string(),
+                exe_path: r"C:\Windows\System32\gamma.exe".to_string(),
+                cpu_pct: 80.5,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_conns: 2,
+                remote_endpoints: String::new(),
+            },
+            ProcessSnap {
+                pid: 100,
+                name: "alpha.exe".to_string(),
+                exe_path: r"C:\Program Files\Alpha\alpha.exe".to_string(),
+                cpu_pct: 1.5,
+                disk_read_bps: 0,
+                disk_write_bps: 0,
+                net_conns: 0,
+                remote_endpoints: String::new(),
+            },
+        ];
+
+        let frozen_rows = GuiState::build_frozen_process_rows(
+            &frozen_ids,
+            &prev_rows,
+            &next_live_procs,
+            &wl,
+            Lang::Pl,
+        );
+
+        // Exact visual indices 0, 1, 2 preserved — PID 200 did NOT move from index 1!
+        assert_eq!(frozen_rows.len(), 3);
+        assert_eq!(frozen_rows[0].entity_id, 100);
+        assert_eq!(frozen_rows[1].entity_id, 200);
+        assert_eq!(frozen_rows[2].entity_id, 300);
+
+        // In-place metric update on index 2 (gamma.exe jumped to 80.5%)
+        assert_eq!(frozen_rows[2].cells[2], "80.5%");
+
+        // Pinned target at index 1 shows 0.0% and [Biała lista] badge while keeping clean copy field
+        assert_eq!(frozen_rows[1].cells[2], "0.0%");
+        assert!(frozen_rows[1].cells[1].contains("[Biała lista]"));
+        assert_eq!(frozen_rows[1].highlight, RowHighlight::ProcessWhitelisted);
+        assert_eq!(
+            frozen_rows[1].copy_fields[1],
+            ("Nazwa procesu".to_string(), "pinned_target.exe".to_string())
+        );
     }
 }

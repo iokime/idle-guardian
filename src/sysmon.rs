@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, local_timestamp_hms_ms, MonitorConfig, ProcessSnap,
-    RecentCpuActive, SharedContext, SpikeEvent, SpikeKind, HISTORY_LEN,
+    format_bytes_per_sec, get_tick_ms, local_timestamp_hms_ms, normalize_process_key,
+    MonitorConfig, ProcessSnap, RecentCpuActive, SharedContext, SpikeEvent, SpikeKind, HISTORY_LEN,
 };
 
 const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
@@ -459,6 +459,7 @@ impl SpikeDetector {
         net_tx_bps: u64,
         procs: &[Proc1sMetric],
         cfg: &MonitorConfig,
+        whitelist: &BTreeSet<String>,
         emit_events: bool,
     ) -> Vec<PendingSpike> {
         let mut out = Vec::new();
@@ -471,6 +472,7 @@ impl SpikeDetector {
             active_keys.insert(p.key);
             let entry = self.pid_baselines.entry(p.key).or_default();
             let disk_total = p.disk_read_bps.saturating_add(p.disk_write_bps);
+            let proc_whitelisted = is_proc_whitelisted(whitelist, &p.name, &p.exe_path);
 
             if !entry.initialized {
                 entry.initialized = true;
@@ -492,7 +494,11 @@ impl SpikeDetector {
             let is_cpu_spike = p.cpu_pct >= cfg.cpu_spike_threshold_pct
                 && cpu_jump >= cfg.cpu_spike_threshold_pct;
 
-            if emit_events && is_cpu_spike && entry.cpu_cd.allows(now_ms, p.cpu_pct as f64) {
+            if emit_events
+                && !proc_whitelisted
+                && is_cpu_spike
+                && entry.cpu_cd.allows(now_ms, p.cpu_pct as f64)
+            {
                 entry.cpu_cd = CooldownRecord {
                     last_emit_ms: now_ms,
                     last_magnitude: p.cpu_pct as f64,
@@ -553,7 +559,11 @@ impl SpikeDetector {
             let is_disk_spike = disk_total >= cfg.disk_spike_threshold_bps
                 && (base_disk < 1024.0 || disk_f >= base_disk * 2.0);
 
-            if emit_events && is_disk_spike && entry.disk_cd.allows(now_ms, disk_f) {
+            if emit_events
+                && !proc_whitelisted
+                && is_disk_spike
+                && entry.disk_cd.allows(now_ms, disk_f)
+            {
                 entry.disk_cd = CooldownRecord {
                     last_emit_ms: now_ms,
                     last_magnitude: disk_f,
@@ -616,108 +626,123 @@ impl SpikeDetector {
             && (base_net < near_zero_floor || net_f >= base_net * 2.0);
 
         if emit_events && is_net_spike {
-            let ranked = rank_network_suspects(procs, net_total);
-            let top_pid = ranked.first().map(|p| p.pid).unwrap_or(4);
-            let pid_changed = top_pid != self.last_net_suspect_pid && self.last_net_suspect_pid != 0;
+            let (ranked, had_any_active_suspect) =
+                rank_network_suspects(procs, net_total, whitelist);
+            // If active network processes were driving the spike and ALL of them are whitelisted,
+            // suppress the network spike warning completely.
+            let suppressed_by_whitelist = ranked.is_empty() && had_any_active_suspect;
 
-            if pid_changed || self.net_cd.allows(now_ms, net_f) {
-                self.net_cd = CooldownRecord {
-                    last_emit_ms: now_ms,
-                    last_magnitude: net_f,
-                };
-                self.last_net_suspect_pid = top_pid;
+            if !suppressed_by_whitelist {
+                let top_pid = ranked.first().map(|p| p.pid).unwrap_or(4);
+                let pid_changed =
+                    top_pid != self.last_net_suspect_pid && self.last_net_suspect_pid != 0;
 
-                let value_summary = format!(
-                    "DL: {} | UL: {}",
-                    format_bytes_per_sec(net_rx_bps),
-                    format_bytes_per_sec(net_tx_bps)
-                );
-                let value_summary_en = value_summary.clone();
+                if pid_changed || self.net_cd.allows(now_ms, net_f) {
+                    self.net_cd = CooldownRecord {
+                        last_emit_ms: now_ms,
+                        last_magnitude: net_f,
+                    };
+                    self.last_net_suspect_pid = top_pid;
 
-                if let Some(top) = ranked.first() {
-                    let (ip_part, ip_part_en) = if !top.remote_endpoints.is_empty() {
-                        if top.new_ext_conns > 0 {
+                    let value_summary = format!(
+                        "DL: {} | UL: {}",
+                        format_bytes_per_sec(net_rx_bps),
+                        format_bytes_per_sec(net_tx_bps)
+                    );
+                    let value_summary_en = value_summary.clone();
+
+                    if let Some(top) = ranked.first() {
+                        let (ip_part, ip_part_en) = if !top.remote_endpoints.is_empty() {
+                            if top.new_ext_conns > 0 {
+                                (
+                                    format!(
+                                        "Zdalne IP: {} (nowe poł.: {}, aktywne: {})",
+                                        top.remote_endpoints, top.new_ext_conns, top.net_conns
+                                    ),
+                                    format!(
+                                        "Remote IP: {} (new conns: {}, active: {})",
+                                        top.remote_endpoints, top.new_ext_conns, top.net_conns
+                                    ),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "Zdalne IP: {} (aktywne poł.: {})",
+                                        top.remote_endpoints, top.net_conns
+                                    ),
+                                    format!(
+                                        "Remote IP: {} (active conns: {})",
+                                        top.remote_endpoints, top.net_conns
+                                    ),
+                                )
+                            }
+                        } else if top.other_bps > 0 {
+                            let other_str = format_bytes_per_sec(top.other_bps);
                             (
                                 format!(
-                                    "Zdalne IP: {} (nowe poł.: {}, aktywne: {})",
-                                    top.remote_endpoints, top.new_ext_conns, top.net_conns
+                                    "Transfer I/O (Other): {} (gniazda: {})",
+                                    other_str, top.net_conns
                                 ),
                                 format!(
-                                    "Remote IP: {} (new conns: {}, active: {})",
-                                    top.remote_endpoints, top.new_ext_conns, top.net_conns
+                                    "I/O transfer (Other): {} (sockets: {})",
+                                    other_str, top.net_conns
                                 ),
                             )
                         } else {
                             (
-                                format!(
-                                    "Zdalne IP: {} (aktywne poł.: {})",
-                                    top.remote_endpoints, top.net_conns
-                                ),
-                                format!(
-                                    "Remote IP: {} (active conns: {})",
-                                    top.remote_endpoints, top.net_conns
-                                ),
+                                format!("Aktywne gniazda sieciowe: {}", top.net_conns),
+                                format!("Active network sockets: {}", top.net_conns),
                             )
+                        };
+
+                        let base_str = format_bytes_per_sec(base_net.round() as u64);
+                        let mut details = format!("{} | Tło sieci: {}", ip_part, base_str);
+                        let mut details_en =
+                            format!("{} | Network baseline: {}", ip_part_en, base_str);
+                        if let Some(second) = ranked.get(1) {
+                            if !second.remote_endpoints.is_empty() {
+                                details.push_str(&format!(
+                                    " | Także aktywne: {} ({})",
+                                    second.name, second.remote_endpoints
+                                ));
+                                details_en.push_str(&format!(
+                                    " | Also active: {} ({})",
+                                    second.name, second.remote_endpoints
+                                ));
+                            }
                         }
-                    } else if top.other_bps > 0 {
-                        let other_str = format_bytes_per_sec(top.other_bps);
-                        (
-                            format!("Transfer I/O (Other): {} (gniazda: {})", other_str, top.net_conns),
-                            format!("I/O transfer (Other): {} (sockets: {})", other_str, top.net_conns),
-                        )
+
+                        out.push(PendingSpike {
+                            kind: SpikeKind::Network,
+                            pid: top.pid,
+                            process_name: top.name.clone(),
+                            exe_path: top.exe_path.clone(),
+                            value_summary,
+                            details,
+                            value_summary_en,
+                            details_en,
+                            magnitude: net_f,
+                        });
                     } else {
-                        (
-                            format!("Aktywne gniazda sieciowe: {}", top.net_conns),
-                            format!("Active network sockets: {}", top.net_conns),
-                        )
-                    };
-
-                    let base_str = format_bytes_per_sec(base_net.round() as u64);
-                    let mut details = format!("{} | Tło sieci: {}", ip_part, base_str);
-                    let mut details_en = format!("{} | Network baseline: {}", ip_part_en, base_str);
-                    if let Some(second) = ranked.get(1) {
-                        if !second.remote_endpoints.is_empty() {
-                            details.push_str(&format!(
-                                " | Także aktywne: {} ({})",
-                                second.name, second.remote_endpoints
-                            ));
-                            details_en.push_str(&format!(
-                                " | Also active: {} ({})",
-                                second.name, second.remote_endpoints
-                            ));
-                        }
+                        let base_str = format_bytes_per_sec(base_net.round() as u64);
+                        out.push(PendingSpike {
+                            kind: SpikeKind::Network,
+                            pid: 4,
+                            process_name: "System / Stos sieciowy".to_string(),
+                            exe_path: String::new(),
+                            value_summary,
+                            details: format!(
+                                "Skok z tła {} (brak widocznych zewnętrznych połączeń TCP/UDP)",
+                                base_str
+                            ),
+                            value_summary_en,
+                            details_en: format!(
+                                "Spike from baseline {} (no visible external TCP/UDP connections)",
+                                base_str
+                            ),
+                            magnitude: net_f,
+                        });
                     }
-
-                    out.push(PendingSpike {
-                        kind: SpikeKind::Network,
-                        pid: top.pid,
-                        process_name: top.name.clone(),
-                        exe_path: top.exe_path.clone(),
-                        value_summary,
-                        details,
-                        value_summary_en,
-                        details_en,
-                        magnitude: net_f,
-                    });
-                } else {
-                    let base_str = format_bytes_per_sec(base_net.round() as u64);
-                    out.push(PendingSpike {
-                        kind: SpikeKind::Network,
-                        pid: 4,
-                        process_name: "System / Stos sieciowy".to_string(),
-                        exe_path: String::new(),
-                        value_summary,
-                        details: format!(
-                            "Skok z tła {} (brak widocznych zewnętrznych połączeń TCP/UDP)",
-                            base_str
-                        ),
-                        value_summary_en,
-                        details_en: format!(
-                            "Spike from baseline {} (no visible external TCP/UDP connections)",
-                            base_str
-                        ),
-                        magnitude: net_f,
-                    });
                 }
             }
         }
@@ -733,9 +758,51 @@ impl SpikeDetector {
     }
 }
 
-fn rank_network_suspects(procs: &[Proc1sMetric], net_total_bps: u64) -> Vec<&Proc1sMetric> {
+#[inline]
+fn is_proc_whitelisted(whitelist: &BTreeSet<String>, name: &str, exe_path: &str) -> bool {
+    if whitelist.is_empty() {
+        return false;
+    }
+    let k_name = normalize_process_key(name);
+    if !k_name.is_empty() && whitelist.contains(&k_name) {
+        return true;
+    }
+    if !exe_path.is_empty() {
+        let k_path = normalize_process_key(exe_path);
+        if !k_path.is_empty() && whitelist.contains(&k_path) {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_recent_cpu_list(
+    recent_active_map: &HashMap<u32, RecentCpuActive>,
+    whitelist: &BTreeSet<String>,
+) -> Vec<RecentCpuActive> {
+    let mut recent_list: Vec<RecentCpuActive> = recent_active_map
+        .values()
+        .filter(|r| !is_proc_whitelisted(whitelist, &r.name, &r.exe_path))
+        .cloned()
+        .collect();
+    recent_list.sort_by(|a, b| {
+        b.cpu_pct_instant
+            .partial_cmp(&a.cpu_pct_instant)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.last_active_tick_ms.cmp(&a.last_active_tick_ms))
+    });
+    recent_list.truncate(MAX_RECENT_CPU_ENTRIES);
+    recent_list
+}
+
+fn rank_network_suspects<'a>(
+    procs: &'a [Proc1sMetric],
+    net_total_bps: u64,
+    whitelist: &BTreeSet<String>,
+) -> (Vec<&'a Proc1sMetric>, bool) {
     let min_unconnected_other = (net_total_bps / 4).max(16 * 1024);
-    let mut candidates: Vec<(f64, &Proc1sMetric)> = Vec::new();
+    let mut candidates: Vec<(f64, &'a Proc1sMetric)> = Vec::new();
+    let mut had_any_active_suspect = false;
 
     for p in procs {
         let has_ext = p.ext_primary_conns > 0 || !p.remote_endpoints.is_empty();
@@ -764,12 +831,16 @@ fn rank_network_suspects(procs: &[Proc1sMetric], net_total_bps: u64) -> Vec<&Pro
             + (p.cpu_pct as f64) * 2_000.0;
 
         if score > 0.0 {
-            candidates.push((score, p));
+            had_any_active_suspect = true;
+            if !is_proc_whitelisted(whitelist, &p.name, &p.exe_path) {
+                candidates.push((score, p));
+            }
         }
     }
 
     candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    candidates.into_iter().take(3).map(|(_, p)| p).collect()
+    let ranked = candidates.into_iter().take(3).map(|(_, p)| p).collect();
+    (ranked, had_any_active_suspect)
 }
 
 fn logical_cpu_count() -> usize {
@@ -1424,18 +1495,10 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
 
         recent_active_map
             .retain(|_, v| now_tick_ms.saturating_sub(v.last_active_tick_ms) <= RECENT_CPU_WINDOW_MS);
-        let mut recent_list: Vec<RecentCpuActive> = recent_active_map.values().cloned().collect();
-        recent_list.sort_by(|a, b| {
-            b.cpu_pct_instant
-                .partial_cmp(&a.cpu_pct_instant)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.last_active_tick_ms.cmp(&a.last_active_tick_ms))
-        });
-        recent_list.truncate(MAX_RECENT_CPU_ENTRIES);
 
         if tick_counter % 5 != 0 {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.recent_cpu_active = recent_list;
+            st.recent_cpu_active = build_recent_cpu_list(&recent_active_map, &st.whitelist);
             continue;
         }
 
@@ -1552,9 +1615,9 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
             last_armed_ms = armed_now;
         }
 
-        let cfg = {
+        let (cfg, whitelist_snap) = {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.config.clone()
+            (st.config.clone(), st.whitelist.clone())
         };
         let emit_events = !ctx.paused.load(Ordering::Relaxed);
         let pending_spikes = detector.evaluate_1s(
@@ -1564,6 +1627,7 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
             total_net_tx_bps,
             &metrics_1s,
             &cfg,
+            &whitelist_snap,
             emit_events,
         );
 
@@ -1595,7 +1659,7 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
 
         {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.recent_cpu_active = recent_list;
+            st.recent_cpu_active = build_recent_cpu_list(&recent_active_map, &st.whitelist);
             st.top_processes = top_processes;
 
             st.summary.total_cpu_pct = total_cpu_pct;
@@ -1622,7 +1686,9 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
             }
 
             for ev in ready_events {
-                st.push_spike(ev);
+                if !st.is_whitelisted(&ev.process_name) && !st.is_whitelisted(&ev.exe_path) {
+                    st.push_spike(ev);
+                }
             }
         }
     }
@@ -1732,16 +1798,17 @@ mod tests {
     #[test]
     fn test_cpu_spike_ema_and_cooldown() {
         let cfg = MonitorConfig::default();
+        let empty_wl = BTreeSet::new();
         let mut det = SpikeDetector::new();
 
         // Tick 1: initial seed at calm 0.4% CPU -> no spike
         let p0 = [make_proc(1234, "agent.exe", 0.4, 0, 0, 0, 0, 0, "")];
-        let s0 = det.evaluate_1s(1000, 1.0, 0, 0, &p0, &cfg, true);
+        let s0 = det.evaluate_1s(1000, 1.0, 0, 0, &p0, &cfg, &empty_wl, true);
         assert!(s0.is_empty());
 
         // Tick 2: sudden jump to 14.5% (>= 6.0% threshold) -> emits CPU spike
         let p1 = [make_proc(1234, "agent.exe", 14.5, 0, 0, 0, 0, 0, "")];
-        let s1 = det.evaluate_1s(2000, 16.0, 0, 0, &p1, &cfg, true);
+        let s1 = det.evaluate_1s(2000, 16.0, 0, 0, &p1, &cfg, &empty_wl, true);
         assert_eq!(s1.len(), 1);
         assert_eq!(s1[0].kind, SpikeKind::Cpu);
         assert_eq!(s1[0].pid, 1234);
@@ -1759,12 +1826,12 @@ mod tests {
 
         // Tick 3 (1s later, within 5s cooldown): 15.0% (< 1.5x of 14.5%) is suppressed
         let p2 = [make_proc(1234, "agent.exe", 15.0, 0, 0, 0, 0, 0, "")];
-        let s2 = det.evaluate_1s(3000, 16.0, 0, 0, &p2, &cfg, true);
+        let s2 = det.evaluate_1s(3000, 16.0, 0, 0, &p2, &cfg, &empty_wl, true);
         assert!(s2.is_empty(), "cooldown should suppress similar spike");
 
         // Tick 4 (still within 5s cooldown, but jumps >= 1.5x to 25.0%): allowed through!
         let p3 = [make_proc(1234, "agent.exe", 25.0, 0, 0, 0, 0, 0, "")];
-        let s3 = det.evaluate_1s(4000, 26.0, 0, 0, &p3, &cfg, true);
+        let s3 = det.evaluate_1s(4000, 26.0, 0, 0, &p3, &cfg, &empty_wl, true);
         assert_eq!(s3.len(), 1);
         assert_eq!(s3[0].kind, SpikeKind::Cpu);
 
@@ -1773,7 +1840,7 @@ mod tests {
             make_proc(1234, "agent.exe", 0.5, 0, 0, 0, 0, 0, ""),
             make_proc(9999, "transient_task.exe", 11.2, 0, 0, 0, 0, 0, ""),
         ];
-        let s4 = det.evaluate_1s(5000, 12.0, 0, 0, &p4, &cfg, true);
+        let s4 = det.evaluate_1s(5000, 12.0, 0, 0, &p4, &cfg, &empty_wl, true);
         assert_eq!(s4.len(), 1);
         assert_eq!(s4[0].pid, 9999);
     }
@@ -1781,6 +1848,7 @@ mod tests {
     #[test]
     fn test_disk_and_network_spike_detection() {
         let cfg = MonitorConfig::default();
+        let empty_wl = BTreeSet::new();
         let mut det = SpikeDetector::new();
 
         // Seed calm baseline
@@ -1789,7 +1857,7 @@ mod tests {
             make_proc(300, "cloud_sync.exe", 0.2, 0, 0, 512, 1, 0, "47.88.12.34:443"),
         ];
         assert!(det
-            .evaluate_1s(1000, 1.0, 1024, 512, &calm, &cfg, true)
+            .evaluate_1s(1000, 1.0, 1024, 512, &calm, &cfg, &empty_wl, true)
             .is_empty());
 
         // Sudden disk burst on PID 200 (2 MB/s R + 1 MB/s W) & network burst (250 KB/s DL + 80 KB/s UL)
@@ -1807,7 +1875,8 @@ mod tests {
                 "47.88.12.34:443",
             ),
         ];
-        let spikes = det.evaluate_1s(2000, 4.0, 250 * 1024, 80 * 1024, &burst, &cfg, true);
+        let spikes =
+            det.evaluate_1s(2000, 4.0, 250 * 1024, 80 * 1024, &burst, &cfg, &empty_wl, true);
         assert_eq!(spikes.len(), 2);
 
         let disk_sp = spikes.iter().find(|s| s.kind == SpikeKind::Disk).unwrap();
@@ -1823,6 +1892,171 @@ mod tests {
         assert!(net_sp.value_summary.contains("DL:"));
         assert!(net_sp.details.contains("47.88.12.34:443"));
         assert!(net_sp.details_en.contains("Remote IP: 47.88.12.34:443"));
+    }
+
+    #[test]
+    fn test_whitelist_suppresses_cpu_disk_and_network_spikes() {
+        let cfg = MonitorConfig::default();
+        let mut wl = BTreeSet::new();
+        wl.insert(normalize_process_key("TrustedRender.exe"));
+        wl.insert(normalize_process_key("C:\\Program Files\\Steam\\steam.exe"));
+
+        let mut det = SpikeDetector::new();
+
+        // Tick 1: seed baseline
+        let seed = [
+            make_proc(101, "TrustedRender.exe", 0.2, 0, 0, 0, 0, 0, ""),
+            make_proc(102, "steam.exe", 0.3, 0, 0, 512, 1, 0, "155.133.248.10:443"),
+            make_proc(103, "rogue_helper.exe", 0.1, 0, 0, 0, 0, 0, ""),
+        ];
+        assert!(det
+            .evaluate_1s(1000, 1.0, 1024, 512, &seed, &cfg, &wl, true)
+            .is_empty());
+
+        // Tick 2: Whitelisted TrustedRender.exe spikes CPU (45%) & Disk (10 MB/s),
+        // and whitelisted steam.exe drives a 400 KB/s network burst alone -> ZERO spikes emitted!
+        let wl_only_burst = [
+            make_proc(
+                101,
+                "TrustedRender.exe",
+                45.0,
+                6 * 1024 * 1024,
+                4 * 1024 * 1024,
+                0,
+                0,
+                0,
+                "",
+            ),
+            make_proc(
+                102,
+                "steam.exe",
+                4.0,
+                0,
+                0,
+                400 * 1024,
+                3,
+                2,
+                "155.133.248.10:443",
+            ),
+            make_proc(103, "rogue_helper.exe", 0.2, 0, 0, 0, 0, 0, ""),
+        ];
+        let spikes_wl = det.evaluate_1s(
+            2000,
+            50.0,
+            350 * 1024,
+            50 * 1024,
+            &wl_only_burst,
+            &cfg,
+            &wl,
+            true,
+        );
+        assert!(
+            spikes_wl.is_empty(),
+            "whitelisted processes must emit zero CPU/Disk/Network spikes, got: {:?}",
+            spikes_wl
+        );
+
+        // Tick 3: Non-whitelisted rogue_helper.exe spikes CPU (18%), Disk (2 MB/s), and Network
+        // alongside whitelisted steam.exe -> spikes MUST fire strictly for rogue_helper.exe!
+        let mixed_burst = [
+            make_proc(
+                101,
+                "TrustedRender.exe",
+                48.0,
+                5 * 1024 * 1024,
+                5 * 1024 * 1024,
+                0,
+                0,
+                0,
+                "",
+            ),
+            make_proc(
+                102,
+                "steam.exe",
+                3.0,
+                0,
+                0,
+                900 * 1024,
+                4,
+                2,
+                "155.133.248.10:443",
+            ),
+            make_proc(
+                103,
+                "rogue_helper.exe",
+                18.0,
+                1024 * 1024,
+                1024 * 1024,
+                300 * 1024,
+                1,
+                1,
+                "185.10.20.30:443",
+            ),
+        ];
+        let spikes_mixed = det.evaluate_1s(
+            3000,
+            70.0,
+            900 * 1024,
+            300 * 1024,
+            &mixed_burst,
+            &cfg,
+            &wl,
+            true,
+        );
+        assert_eq!(spikes_mixed.len(), 3);
+        assert!(spikes_mixed.iter().all(|s| s.pid == 103));
+        assert!(spikes_mixed.iter().any(|s| s.kind == SpikeKind::Cpu));
+        assert!(spikes_mixed.iter().any(|s| s.kind == SpikeKind::Disk));
+        let net_sp = spikes_mixed
+            .iter()
+            .find(|s| s.kind == SpikeKind::Network)
+            .unwrap();
+        assert_eq!(net_sp.process_name, "rogue_helper.exe");
+        assert!(net_sp.details.contains("185.10.20.30:443"));
+        assert!(!net_sp.details.contains("steam.exe"));
+        assert!(!net_sp.details_en.contains("steam.exe"));
+    }
+
+    #[test]
+    fn test_whitelist_recent_cpu_excluded_but_top_processes_kept() {
+        let mut wl = BTreeSet::new();
+        wl.insert(normalize_process_key("ffmpeg.exe"));
+
+        let mut recent_map = HashMap::new();
+        recent_map.insert(
+            501,
+            RecentCpuActive {
+                pid: 501,
+                name: "ffmpeg.exe".to_string(),
+                exe_path: "C:\\Tools\\ffmpeg.exe".to_string(),
+                last_active_tick_ms: 5000,
+                cpu_pct_instant: 35.0,
+            },
+        );
+        recent_map.insert(
+            502,
+            RecentCpuActive {
+                pid: 502,
+                name: "auto_clicker.exe".to_string(),
+                exe_path: "C:\\App\\auto_clicker.exe".to_string(),
+                last_active_tick_ms: 5000,
+                cpu_pct_instant: 2.5,
+            },
+        );
+
+        let filtered_recent = build_recent_cpu_list(&recent_map, &wl);
+        assert_eq!(filtered_recent.len(), 1);
+        assert_eq!(filtered_recent[0].pid, 502);
+        assert_eq!(filtered_recent[0].name, "auto_clicker.exe");
+
+        let metrics = [
+            make_proc(501, "ffmpeg.exe", 35.0, 0, 0, 0, 0, 0, ""),
+            make_proc(502, "auto_clicker.exe", 2.5, 0, 0, 0, 0, 0, ""),
+        ];
+        let top = build_top_processes(&metrics);
+        assert_eq!(top.len(), 2);
+        assert!(top.iter().any(|p| p.pid == 501 && p.name == "ffmpeg.exe"));
+        assert!(top.iter().any(|p| p.pid == 502 && p.name == "auto_clicker.exe"));
     }
 
     #[test]

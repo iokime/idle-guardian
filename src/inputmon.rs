@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut, read_unaligned};
@@ -8,8 +8,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::types::{
-    get_tick_ms, local_timestamp_hms_ms, InputEventKind, InputOrigin, MouseInputEvent,
-    RecentCpuActive, SharedContext,
+    get_tick_ms, local_timestamp_hms_ms, normalize_process_key, InputEventKind, InputOrigin,
+    MouseInputEvent, RecentCpuActive, SharedContext,
 };
 
 type HWND = isize;
@@ -926,10 +926,13 @@ fn run_enrichment_worker(
             )
         };
 
-        let recent_cpu_snapshot = {
+        let (recent_cpu_snapshot, whitelist_snapshot) = {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.recent_cpu_active.clone()
+            (st.recent_cpu_active.clone(), st.whitelist.clone())
         };
+
+        let suspect_summary =
+            summarize_suspect_processes(&recent_cpu_snapshot, raw.tick_ms, &whitelist_snapshot);
 
         let origin = classify_origin(
             raw.flags,
@@ -942,6 +945,7 @@ fn run_enrichment_worker(
             fallback_pen.as_deref(),
             fallback_mouse.as_deref(),
             &recent_cpu_snapshot,
+            &whitelist_snapshot,
         );
 
         let is_injected = matches!(origin, InputOrigin::SoftwareInjected { .. });
@@ -976,6 +980,16 @@ fn run_enrichment_worker(
 
         let (target_process, target_window) =
             inspect_target_window_at(raw.x, raw.y, raw.tick_ms, own_pid, &mut pid_cache);
+
+        if should_suppress_injected_event(
+            &origin,
+            &target_process,
+            &suspect_summary,
+            &whitelist_snapshot,
+        ) {
+            continue;
+        }
+
         let foreground_process = inspect_foreground_process(raw.tick_ms, own_pid, &mut pid_cache);
 
         let ev = MouseInputEvent {
@@ -996,6 +1010,12 @@ fn run_enrichment_worker(
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         if !ctx.paused.load(Ordering::Relaxed)
             && should_record_event(false, ev.kind, st.config.log_mouse_moves, ev.idle_secs_before)
+            && !should_suppress_injected_event(
+                &ev.origin,
+                &ev.target_process,
+                &suspect_summary,
+                &st.whitelist,
+            )
         {
             st.push_input(ev);
         }
@@ -1023,10 +1043,45 @@ fn is_mi_wp_signature(dw_extra_info: usize) -> bool {
     valid_upper && (dw_extra_info & MI_WP_SIGNATURE_MASK) == MI_WP_SIGNATURE
 }
 
-fn format_suspect_processes(recent_cpu: &[RecentCpuActive], event_tick_ms: u64) -> String {
+fn is_process_whitelisted(whitelist: &BTreeSet<String>, raw: &str) -> bool {
+    if whitelist.is_empty() {
+        return false;
+    }
+    let key = normalize_process_key(raw);
+    if !key.is_empty() && whitelist.contains(&key) {
+        return true;
+    }
+    if let Some((prefix, _)) = raw.split_once(" (PID ") {
+        let pkey = normalize_process_key(prefix);
+        if !pkey.is_empty() && whitelist.contains(&pkey) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_recent_cpu_whitelisted(whitelist: &BTreeSet<String>, p: &RecentCpuActive) -> bool {
+    is_process_whitelisted(whitelist, &p.name) || is_process_whitelisted(whitelist, &p.exe_path)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SuspectSummary {
+    formatted: String,
+    non_whitelisted_count: usize,
+}
+
+fn summarize_suspect_processes(
+    recent_cpu: &[RecentCpuActive],
+    event_tick_ms: u64,
+    whitelist: &BTreeSet<String>,
+) -> SuspectSummary {
     let mut matches: Vec<&RecentCpuActive> = recent_cpu
         .iter()
-        .filter(|p| p.pid != 0 && p.last_active_tick_ms.abs_diff(event_tick_ms) <= 1000)
+        .filter(|p| {
+            p.pid != 0
+                && p.last_active_tick_ms.abs_diff(event_tick_ms) <= 1000
+                && !is_recent_cpu_whitelisted(whitelist, p)
+        })
         .collect();
 
     matches.sort_by(|a, b| {
@@ -1035,16 +1090,43 @@ fn format_suspect_processes(recent_cpu: &[RecentCpuActive], event_tick_ms: u64) 
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    if matches.is_empty() {
-        return "brak widocznego procesu user-mode".to_string();
-    }
+    let non_whitelisted_count = matches.len();
+    let formatted = if matches.is_empty() {
+        "brak widocznego procesu user-mode".to_string()
+    } else {
+        matches
+            .into_iter()
+            .take(3)
+            .map(|p| format!("{} {} ({:.1}%)", p.pid, p.name, p.cpu_pct_instant))
+            .collect::<Vec<String>>()
+            .join(", ")
+    };
 
-    matches
-        .into_iter()
-        .take(3)
-        .map(|p| format!("{} {} ({:.1}%)", p.pid, p.name, p.cpu_pct_instant))
-        .collect::<Vec<String>>()
-        .join(", ")
+    SuspectSummary {
+        formatted,
+        non_whitelisted_count,
+    }
+}
+
+fn format_suspect_processes(
+    recent_cpu: &[RecentCpuActive],
+    event_tick_ms: u64,
+    whitelist: &BTreeSet<String>,
+) -> String {
+    summarize_suspect_processes(recent_cpu, event_tick_ms, whitelist).formatted
+}
+
+fn should_suppress_injected_event(
+    origin: &InputOrigin,
+    target_process: &str,
+    suspect_summary: &SuspectSummary,
+    whitelist: &BTreeSet<String>,
+) -> bool {
+    if !matches!(origin, InputOrigin::SoftwareInjected { .. }) {
+        return false;
+    }
+    suspect_summary.non_whitelisted_count == 0
+        && is_process_whitelisted(whitelist, target_process)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1059,11 +1141,12 @@ fn classify_origin(
     fallback_pen_name: Option<&str>,
     fallback_mouse_name: Option<&str>,
     recent_cpu_active: &[RecentCpuActive],
+    whitelist: &BTreeSet<String>,
 ) -> InputOrigin {
     // a) Check LLMHF_INJECTED (0x01) or LLMHF_LOWER_IL_INJECTED (0x02)
     if (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0 {
         let lower_il = (flags & LLMHF_LOWER_IL_INJECTED) != 0;
-        let suspect_processes = format_suspect_processes(recent_cpu_active, event_tick_ms);
+        let suspect_processes = format_suspect_processes(recent_cpu_active, event_tick_ms, whitelist);
         return InputOrigin::SoftwareInjected {
             lower_il,
             suspect_processes,
@@ -1124,7 +1207,8 @@ fn classify_origin(
 
     if let Some(raw) = recent_any_raw.filter(|r| r.tick_ms.abs_diff(event_tick_ms) <= 150) {
         if raw.h_device == 0 {
-            let suspect_processes = format_suspect_processes(recent_cpu_active, event_tick_ms);
+            let suspect_processes =
+                format_suspect_processes(recent_cpu_active, event_tick_ms, whitelist);
             return InputOrigin::SoftwareInjected {
                 lower_il: false,
                 suspect_processes,
@@ -1373,6 +1457,7 @@ mod tests {
 
     #[test]
     fn test_classify_mi_wp_signature_touch_vs_pen() {
+        let empty_wl = BTreeSet::new();
         let touch_snap = RawInputSnapshot {
             tick_ms: 9900,
             h_device: 0x1234,
@@ -1394,6 +1479,7 @@ mod tests {
             None,
             Some("HID#Mouse"),
             &[],
+            &empty_wl,
         );
         assert_eq!(
             origin_touch,
@@ -1416,6 +1502,7 @@ mod tests {
             None,
             None,
             &[],
+            &empty_wl,
         );
         assert_eq!(
             origin_touch_se,
@@ -1437,6 +1524,7 @@ mod tests {
             Some("HID#VID_056A&PID_508E"),
             None,
             &[],
+            &empty_wl,
         );
         assert_eq!(
             origin_pen,
@@ -1448,6 +1536,7 @@ mod tests {
 
     #[test]
     fn test_classify_llmhf_injected_and_suspects() {
+        let empty_wl = BTreeSet::new();
         let recent_cpu = vec![
             RecentCpuActive {
                 pid: 4100,
@@ -1484,6 +1573,7 @@ mod tests {
             None,
             None,
             &recent_cpu,
+            &empty_wl,
         );
         assert_eq!(
             injected,
@@ -1506,6 +1596,7 @@ mod tests {
             None,
             None,
             &recent_cpu,
+            &empty_wl,
         );
         assert_eq!(
             lower_il_empty,
@@ -1517,7 +1608,107 @@ mod tests {
     }
 
     #[test]
+    fn test_whitelist_excludes_suspects_and_filters_injected_warnings() {
+        let recent_cpu = vec![
+            RecentCpuActive {
+                pid: 4100,
+                name: "helper_svc.exe".to_string(),
+                exe_path: r"C:\ProgramData\helper_svc.exe".to_string(),
+                last_active_tick_ms: 49_500,
+                cpu_pct_instant: 12.4,
+            },
+            RecentCpuActive {
+                pid: 8820,
+                name: "tray_clicker.exe".to_string(),
+                exe_path: r"C:\Temp\tray_clicker.exe".to_string(),
+                last_active_tick_ms: 49_920,
+                cpu_pct_instant: 24.8,
+            },
+        ];
+
+        let mut wl = BTreeSet::new();
+        wl.insert(normalize_process_key("TRAY_CLICKER.EXE"));
+
+        // Whitelisted tray_clicker.exe is excluded from format_suspect_processes
+        let formatted_partial = format_suspect_processes(&recent_cpu, 50_000, &wl);
+        assert_eq!(formatted_partial, "4100 helper_svc.exe (12.4%)");
+
+        let partial_origin = classify_origin(
+            LLMHF_INJECTED,
+            0,
+            50_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &recent_cpu,
+            &wl,
+        );
+        assert_eq!(
+            partial_origin,
+            InputOrigin::SoftwareInjected {
+                lower_il: false,
+                suspect_processes: "4100 helper_svc.exe (12.4%)".to_string(),
+            }
+        );
+
+        let partial_summary = summarize_suspect_processes(&recent_cpu, 50_000, &wl);
+        // Non-whitelisted suspect helper_svc.exe is still active, so never suppress even on whitelisted target
+        assert!(!should_suppress_injected_event(
+            &partial_origin,
+            r"tray_clicker.exe (PID 8820 | C:\Temp\tray_clicker.exe)",
+            &partial_summary,
+            &wl,
+        ));
+
+        // Now whitelist both active CPU processes
+        wl.insert(normalize_process_key(r"C:\ProgramData\helper_svc.exe"));
+        let all_wl_summary = summarize_suspect_processes(&recent_cpu, 50_000, &wl);
+        assert_eq!(all_wl_summary.non_whitelisted_count, 0);
+        assert_eq!(
+            all_wl_summary.formatted,
+            "brak widocznego procesu user-mode"
+        );
+
+        let injected_all_wl = InputOrigin::SoftwareInjected {
+            lower_il: false,
+            suspect_processes: all_wl_summary.formatted.clone(),
+        };
+
+        // Suppressed when target_process is also whitelisted and 0 non-whitelisted suspects exist
+        assert!(should_suppress_injected_event(
+            &injected_all_wl,
+            r"tray_clicker.exe (PID 8820 | C:\Temp\tray_clicker.exe)",
+            &all_wl_summary,
+            &wl,
+        ));
+
+        // NOT suppressed when target_process is non-whitelisted (e.g. explorer.exe)
+        assert!(!should_suppress_injected_event(
+            &injected_all_wl,
+            r"explorer.exe (PID 1200 | C:\Windows\explorer.exe)",
+            &all_wl_summary,
+            &wl,
+        ));
+
+        // Hardware TouchScreen / Pen / PhysicalMouse events are NEVER suppressed even on whitelisted target
+        let touch_origin = InputOrigin::TouchScreen {
+            contact_id: 0,
+            device_name: "HID#VID_27C6".to_string(),
+        };
+        assert!(!should_suppress_injected_event(
+            &touch_origin,
+            r"tray_clicker.exe (PID 8820 | C:\Temp\tray_clicker.exe)",
+            &all_wl_summary,
+            &wl,
+        ));
+    }
+
+    #[test]
     fn test_classify_raw_input_and_physical_mouse_fallback() {
+        let empty_wl = BTreeSet::new();
         let digitizer_raw = RawInputSnapshot {
             tick_ms: 19_920,
             h_device: 0x77,
@@ -1539,6 +1730,7 @@ mod tests {
             None,
             Some("HID#Mouse"),
             &[],
+            &empty_wl,
         );
         assert_eq!(
             origin_raw_touch,
@@ -1568,6 +1760,7 @@ mod tests {
             None,
             None,
             &[],
+            &empty_wl,
         );
         assert!(matches!(
             origin_synth,
@@ -1589,6 +1782,7 @@ mod tests {
             None,
             Some("HID#VID_046D&PID_C52B"),
             &[],
+            &empty_wl,
         );
         assert_eq!(
             origin_mouse,
@@ -1598,8 +1792,9 @@ mod tests {
         );
 
         // Default Polish fallback name when no mouse HID seen yet
-        let origin_default_mouse =
-            classify_origin(0, 0, 40_000, None, None, None, None, None, None, &[]);
+        let origin_default_mouse = classify_origin(
+            0, 0, 40_000, None, None, None, None, None, None, &[], &empty_wl,
+        );
         assert_eq!(
             origin_default_mouse,
             InputOrigin::PhysicalMouse {
