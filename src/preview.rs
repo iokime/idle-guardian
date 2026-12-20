@@ -1,7 +1,8 @@
 use std::sync::atomic::Ordering;
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, InputEventKind, InputOrigin, MouseInputEvent, ProcessSnap,
+    format_bytes_per_sec, get_tick_ms, DebloatKind, DebloatServiceEntry, InputEventKind,
+    InputOrigin, Lang, MouseInputEvent, ProcessSnap, ServiceRunState, ServiceStartMode,
     SharedContext, SpikeEvent, SpikeKind,
 };
 
@@ -22,6 +23,7 @@ pub fn populate_preview_context(ctx: &SharedContext) {
     st.inputs.clear();
     st.spikes.clear();
     st.top_processes.clear();
+    st.debloat_services.clear();
     st.touch_clicks_count = 0;
     st.injected_clicks_count = 0;
     st.hardware_mouse_clicks_count = 0;
@@ -401,6 +403,145 @@ pub fn populate_preview_context(ctx: &SharedContext) {
             remote_endpoints: "198.51.100.12:443".to_string(),
         },
     ];
+
+    let lang = ctx.launch_options().initial_lang;
+    let pick = |pl: &str, en: &str| -> String {
+        match lang {
+            Lang::Pl => pl.to_string(),
+            Lang::En => en.to_string(),
+        }
+    };
+
+    // 5. Debloat Windows services & Registry privacy/marketing sample entries
+    st.debloat_services = vec![
+        DebloatServiceEntry {
+            service_name: "DiagTrack".to_string(),
+            display_name: "Connected User Experiences and Telemetry".to_string(),
+            kind: DebloatKind::Service,
+            requires_admin: true,
+            is_privacy_marketing: true,
+            registry_disabled: None,
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Usługa telemetrii i diagnostyki Windows (DiagTrack) — zbiera i wysyła do Microsoft dane diagnostyczne, raporty błędów oraz informacje o używaniu systemu i aplikacji (częsta przyczyna aktywności dysku i sieci w bezczynności).".to_string(),
+            purpose_en: "Windows telemetry and diagnostics service (DiagTrack) — collects and sends diagnostic, crash, and usage telemetry to Microsoft (a common source of background disk/network activity while idle).".to_string(),
+            disable_impact_pl: "Brak wysyłania danych diagnostycznych do Microsoft; nie będzie działać zapis do programu Windows Insider, Centrum opinii (Feedback Hub) oraz spersonalizowane wskazówki i sugestie Windows.".to_string(),
+            disable_impact_en: "No diagnostic telemetry sent to Microsoft; Windows Insider preview enrollment, Feedback Hub telemetry, and personalized Windows tips/suggestions will stop working.".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "WSearch".to_string(),
+            display_name: "Windows Search".to_string(),
+            kind: DebloatKind::Service,
+            requires_admin: true,
+            is_privacy_marketing: false,
+            registry_disabled: None,
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Indeksowanie zawartości plików, wiadomości i menu Start w tle (SearchIndexer.exe — jedna z najczęstszych przyczyn skoków CPU i dysku po przejściu komputera w bezczynność).".to_string(),
+            purpose_en: "Background file content, mail, and Start Menu indexing (SearchIndexer.exe — one of the most frequent causes of idle CPU and disk spikes).".to_string(),
+            disable_impact_pl: "Wyszukiwanie plików w Eksploratorze i Menu Start będzie działać wolniej (bez indeksu treści plików).".to_string(),
+            disable_impact_en: "File Explorer and Start Menu file searches will run slower without pre-built content indexes.".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "SysMain".to_string(),
+            display_name: "SysMain (Superfetch)".to_string(),
+            kind: DebloatKind::Service,
+            requires_admin: true,
+            is_privacy_marketing: false,
+            registry_disabled: None,
+            start_mode: ServiceStartMode::Disabled,
+            run_state: ServiceRunState::Stopped,
+            purpose_pl: "Wstępne ładowanie często używanych aplikacji do pamięci RAM i okresowa optymalizacja dostępu do dysku w bezczynności.".to_string(),
+            purpose_en: "Preloads frequently used applications into RAM and optimizes disk access patterns during idle periods.".to_string(),
+            disable_impact_pl: "Brak wstępnego buforowania aplikacji w RAM (na dyskach SSD/NVMe różnica szybkości startu programów jest minimalna, a znika mielenie dyskiem w idle).".to_string(),
+            disable_impact_en: "No background RAM preloading of apps (minimal app-launch impact on modern NVMe/SSD drives while eliminating idle disk thrashing).".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "reg_telemetry".to_string(),
+            display_name: pick(
+                "Telemetria i dane diagnostyczne Microsoft (AllowTelemetry)",
+                "Microsoft Telemetry & Diagnostic Data (AllowTelemetry)",
+            ),
+            kind: DebloatKind::Registry,
+            requires_admin: true,
+            is_privacy_marketing: true,
+            registry_disabled: Some(false),
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Polityki systemowe HKLM ograniczające poziom wysyłanej telemetrii diagnostycznej Windows do minimum oraz blokujące wyskakujące ankiety opinii.".to_string(),
+            purpose_en: "HKLM system policies restricting Windows diagnostic telemetry level to minimum and disabling feedback prompt notifications.".to_string(),
+            disable_impact_pl: "Zablokowane raporty telemetrii i ankiety Feedback Hub; program Windows Insider wymaga włączonej telemetrii.".to_string(),
+            disable_impact_en: "Diagnostic telemetry uploads and Feedback Hub prompts are blocked; Windows Insider builds require telemetry enabled.".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "reg_advertising_marketing".to_string(),
+            display_name: pick(
+                "Identyfikator reklamowy (Advertising ID) i profilowanie marketingowe",
+                "Advertising ID & Tailored Marketing Experiences",
+            ),
+            kind: DebloatKind::Registry,
+            requires_admin: false,
+            is_privacy_marketing: true,
+            registry_disabled: Some(true),
+            start_mode: ServiceStartMode::Disabled,
+            run_state: ServiceRunState::Stopped,
+            purpose_pl: "Zgody marketingowe użytkownika (HKCU): identyfikator reklamowy aplikacji, spersonalizowane oferty na podstawie danych diagnostycznych i częstotliwość ankiet SIUF.".to_string(),
+            purpose_en: "Per-user marketing consents (HKCU): app Advertising ID, tailored experiences from diagnostic data, and SIUF feedback prompts.".to_string(),
+            disable_impact_pl: "Aplikacje i system nie profilują reklam po identyfikatorze użytkownika (brak wpływu na stabilność systemu; nie wymaga uprawnień Administratora).".to_string(),
+            disable_impact_en: "Apps and Windows stop profiling personalized ads via Advertising ID (zero system stability impact; works without Administrator elevation).".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "reg_tips_ads".to_string(),
+            display_name: pick(
+                "Reklamy, wskazówki i sugestie w Menu Start, Ustawieniach i Ekranie blokady",
+                "Start Menu, Lock Screen & Settings Tips / Ads",
+            ),
+            kind: DebloatKind::Registry,
+            requires_admin: false,
+            is_privacy_marketing: true,
+            registry_disabled: None,
+            start_mode: ServiceStartMode::Manual,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Pobieranie w tle promowanych kafelków, wskazówek i powiadomień marketingowych Microsoft (ContentDeliveryManager).".to_string(),
+            purpose_en: "Background fetching of promoted Start tiles, Windows tips, and lock-screen marketing overlays (ContentDeliveryManager).".to_string(),
+            disable_impact_pl: "Znikają promowane sugestie i reklamy w Menu Start oraz na ekranie blokady.".to_string(),
+            disable_impact_en: "Promoted app suggestions, tips, and lock-screen marketing tips are hidden.".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "reg_silent_apps".to_string(),
+            display_name: pick(
+                "Ciche instalacje promowanych aplikacji ze Sklepu (SilentInstalledApps)",
+                "Silent Promoted Store App Installs (SilentInstalledApps)",
+            ),
+            kind: DebloatKind::Registry,
+            requires_admin: false,
+            is_privacy_marketing: true,
+            registry_disabled: Some(false),
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Automatyczne pobieranie i doinstalowywanie w tle sponsorowanych aplikacji konsumenckich ze Sklepu Microsoft w trakcie bezczynności.".to_string(),
+            purpose_en: "Automatic silent background downloading and installation of promoted consumer Store apps while the PC is idle.".to_string(),
+            disable_impact_pl: "Windows przestaje samoczynnie doinstalowywać sponsorowane gry i aplikacje (Sklep Microsoft działa normalnie przy ręcznej instalacji).".to_string(),
+            disable_impact_en: "Windows stops silently installing sponsored apps/games in the background (manual Microsoft Store installs still work normally).".to_string(),
+        },
+        DebloatServiceEntry {
+            service_name: "reg_delivery_opt".to_string(),
+            display_name: pick(
+                "Delivery Optimization P2P (wysyłanie aktualizacji innym komputerom)",
+                "Delivery Optimization P2P (Background Update Uploads)",
+            ),
+            kind: DebloatKind::Registry,
+            requires_admin: true,
+            is_privacy_marketing: false,
+            registry_disabled: Some(false),
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Udostępnianie pobranych paczek Windows Update innym komputerom przez P2P w tle (częsta przyczyna nagłych skoków uploadu sieciowego w idle).".to_string(),
+            purpose_en: "Peer-to-peer background uploading of cached Windows Update chunks to other PCs (common cause of idle network upload spikes).".to_string(),
+            disable_impact_pl: "Aktualizacje Windows pobierają się bezpośrednio z serwerów HTTP Microsoft bez ruchu P2P.".to_string(),
+            disable_impact_en: "Windows Updates download directly from Microsoft HTTP servers with zero P2P upload traffic.".to_string(),
+        },
+    ];
 }
 
 #[cfg(test)]
@@ -426,6 +567,14 @@ mod tests {
         assert_eq!(st.inputs.len(), 7);
         assert_eq!(st.spikes.len(), 5);
         assert_eq!(st.top_processes.len(), 8);
+        assert_eq!(st.debloat_services.len(), 8);
+        assert_eq!(st.debloat_services[0].service_name, "DiagTrack");
+        assert_eq!(st.debloat_services[0].kind, DebloatKind::Service);
+        assert!(
+            st.debloat_services
+                .iter()
+                .any(|e| e.kind == DebloatKind::Registry)
+        );
         assert_eq!(st.summary.cpu_history.len(), 60);
         assert_eq!(st.summary.disk_history.len(), 60);
         assert_eq!(st.summary.net_history.len(), 60);

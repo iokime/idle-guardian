@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+pub mod debloat;
 pub mod gui;
 pub mod inputmon;
 pub mod preview;
@@ -191,6 +192,8 @@ fn parse_tab(val: &str) -> Option<ViewTab> {
         Some(ViewTab::Spikes)
     } else if val.eq_ignore_ascii_case("processes") || val.eq_ignore_ascii_case("procs") {
         Some(ViewTab::Processes)
+    } else if val.eq_ignore_ascii_case("debloat") || val.eq_ignore_ascii_case("services") {
+        Some(ViewTab::Debloat)
     } else {
         None
     }
@@ -259,12 +262,13 @@ fn main() {
     let preview_mode = opts.preview_mode;
 
     let ctx = types::SharedContext::new();
+    ctx.set_launch_options(opts);
     if preview_mode {
         preview::populate_preview_context(&ctx);
     } else {
         ctx.load_whitelist_from_disk();
+        debloat::refresh_debloat_services(&ctx);
     }
-    ctx.set_launch_options(opts);
 
     let (sys_handle, inp_handle) = if preview_mode {
         (None, None)
@@ -288,7 +292,7 @@ fn main() {
     if let Err(err) = gui_result {
         let (title, msg) = match lang {
             Lang::Pl => (
-                "Idle Strażnik — Błąd interfejsu",
+                "Idle Guardian — Błąd interfejsu",
                 format!("Nie udało się uruchomić okna programu:\n{}", err),
             ),
             Lang::En => (
@@ -341,5 +345,11 @@ mod tests {
         assert_eq!(opts_eq.initial_lang, Lang::Pl);
         assert_eq!(opts_eq.initial_tab, ViewTab::Processes);
         assert_eq!(opts_eq.initial_select_row, Some(3));
+
+        let args_debloat: Vec<String> = ["idle-guardian.exe", "--tab=debloat"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_gui_options(&args_debloat).initial_tab, ViewTab::Debloat);
     }
 }

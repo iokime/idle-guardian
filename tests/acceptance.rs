@@ -69,13 +69,13 @@ fn contains_us_usage_6(haystack: &str) -> bool {
 }
 
 #[test]
-fn cargo_toml_has_version_0_3_0_and_empty_dependencies() {
+fn cargo_toml_has_version_0_5_0_and_empty_dependencies() {
     let cargo_toml_path = repo_root().join("Cargo.toml");
     let content = fs::read_to_string(&cargo_toml_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", cargo_toml_path.display(), e));
 
     let mut in_package = false;
-    let mut found_version_0_3_0 = false;
+    let mut found_version_0_5_0 = false;
     let mut current_section = String::new();
     let mut saw_dependencies_section = false;
     let mut dep_entries: Vec<String> = Vec::new();
@@ -98,8 +98,8 @@ fn cargo_toml_has_version_0_3_0_and_empty_dependencies() {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "version" {
                     let v_clean = v.trim().trim_matches('"');
-                    if v_clean == "0.3.0" {
-                        found_version_0_3_0 = true;
+                    if v_clean == "0.5.0" {
+                        found_version_0_5_0 = true;
                     }
                 }
             }
@@ -115,8 +115,8 @@ fn cargo_toml_has_version_0_3_0_and_empty_dependencies() {
     }
 
     assert!(
-        found_version_0_3_0,
-        "Cargo.toml [package] must specify version = \"0.3.0\""
+        found_version_0_5_0,
+        "Cargo.toml [package] must specify version = \"0.5.0\""
     );
     assert!(
         saw_dependencies_section,

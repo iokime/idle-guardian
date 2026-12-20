@@ -1281,7 +1281,7 @@ fn inspect_target_window_at(
     let class_name = query_window_class(hwnd);
     // Avoid synchronous WM_GETTEXT cross-thread send on our own GUI window.
     let mut title = if pid == own_pid {
-        "Idle Strażnik".to_string()
+        crate::types::APP_NAME.to_string()
     } else {
         query_window_title_safe(hwnd)
     };

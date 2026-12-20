@@ -7,10 +7,20 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, localize_sentinel, normalize_process_key, GuiOptions,
-    InputEventKind, InputOrigin, Lang, MouseInputEvent, ProcessSnap, SharedContext, SpikeEvent,
-    SpikeKind, ViewTab, HISTORY_LEN,
+    format_bytes_per_sec, get_tick_ms, localize_sentinel, normalize_process_key, DebloatKind,
+    DebloatServiceEntry, GuiOptions, InputEventKind, InputOrigin, Lang, MouseInputEvent,
+    ProcessSnap, ServiceRunState, ServiceStartMode, SharedContext, SpikeEvent, SpikeKind,
+    ViewTab, APP_NAME, APP_VERSION,
+    HISTORY_LEN,
 };
+
+// Generated 18x18 premultiplied BGRA toolbar icons (top-down rows, 1296 bytes each)
+const TOOLBAR_ICON_PX: i32 = 18;
+const TOOLBAR_ICON_BYTES: usize = (TOOLBAR_ICON_PX * TOOLBAR_ICON_PX * 4) as usize;
+static ICON_ARM_BGRA: &[u8] = include_bytes!("../assets/icons/icon_arm_18.bgra");
+static ICON_PAUSE_BGRA: &[u8] = include_bytes!("../assets/icons/icon_pause_18.bgra");
+static ICON_SAVE_BGRA: &[u8] = include_bytes!("../assets/icons/icon_save_18.bgra");
+static ICON_WHITELIST_BGRA: &[u8] = include_bytes!("../assets/icons/icon_whitelist_18.bgra");
 
 type BOOL = i32;
 type WPARAM = usize;
@@ -228,6 +238,30 @@ const CMD_COPY_FULL_ROW: usize = 1000;
 const CMD_COPY_FIELD_BASE: usize = 1100;
 const CMD_TOGGLE_WHITELIST: usize = 1200;
 const CMD_UNPIN_ROW: usize = 1300;
+const CMD_DEBLOAT_TOGGLE: usize = 1400;
+const CMD_DEBLOAT_REFRESH: usize = 1401;
+const CMD_DEBLOAT_DISABLE_ALL_PRIVACY: usize = 1402;
+
+// Icons, DIB sections & AlphaBlend
+const WM_SETICON: u32 = 0x0080;
+const ICON_SMALL: usize = 0;
+const ICON_BIG: usize = 1;
+const IMAGE_ICON: u32 = 1;
+const LR_DEFAULTCOLOR: u32 = 0x0000;
+const SM_CXICON: i32 = 11;
+const SM_CYICON: i32 = 12;
+const SM_CXSMICON: i32 = 49;
+const SM_CYSMICON: i32 = 50;
+const APP_ICON_RESOURCE_ID: usize = 1;
+const DIB_RGB_COLORS: u32 = 0;
+const BI_RGB: u32 = 0;
+const AC_SRC_OVER: u8 = 0x00;
+const AC_SRC_ALPHA: u8 = 0x01;
+
+const MB_YESNO: u32 = 0x00000004;
+const MB_ICONQUESTION: u32 = 0x00000020;
+const MB_ICONWARNING: u32 = 0x00000030;
+const IDYES: i32 = 6;
 const CMD_WL_CLEAR_ALL: usize = 1999;
 const CMD_WL_REMOVE_BASE: usize = 2000;
 
@@ -287,6 +321,7 @@ const IDC_BTN_UNPIN: usize = 108;
 const IDC_TAB_INPUTS: usize = 111;
 const IDC_TAB_SPIKES: usize = 112;
 const IDC_TAB_PROCS: usize = 113;
+const IDC_TAB_DEBLOAT: usize = 114;
 const IDC_BTN_LANG_PL: usize = 121;
 const IDC_BTN_LANG_EN: usize = 122;
 const IDC_LISTVIEW: usize = 201;
@@ -499,6 +534,38 @@ struct LVITEMW {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BITMAPINFOHEADER {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BITMAPINFO {
+    bmi_header: BITMAPINFOHEADER,
+    bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BLENDFUNCTION {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
 #[derive(Default)]
 struct LVHITTESTINFO {
     pt: POINT,
@@ -669,6 +736,32 @@ extern "system" {
         hwnd: HWND,
         lptpm: *const c_void,
     ) -> i32;
+    fn LoadImageW(
+        h_inst: HINSTANCE,
+        name: *const u16,
+        image_type: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> HANDLE;
+    fn DestroyIcon(h_icon: HICON) -> BOOL;
+}
+
+#[link(name = "msimg32")]
+extern "system" {
+    fn AlphaBlend(
+        hdc_dest: HDC,
+        x_origin_dest: i32,
+        y_origin_dest: i32,
+        w_dest: i32,
+        h_dest: i32,
+        hdc_src: HDC,
+        x_origin_src: i32,
+        y_origin_src: i32,
+        w_src: i32,
+        h_src: i32,
+        ftn: BLENDFUNCTION,
+    ) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -716,6 +809,14 @@ extern "system" {
     fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
     fn LineTo(hdc: HDC, x: i32, y: i32) -> BOOL;
     fn GetStockObject(i: i32) -> HGDIOBJ;
+    fn CreateDIBSection(
+        hdc: HDC,
+        pbmi: *const c_void,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: HANDLE,
+        offset: u32,
+    ) -> HBITMAP;
 }
 
 #[link(name = "comctl32")]
@@ -895,6 +996,8 @@ enum RowHighlight {
     SpikeNet,
     ProcessHot,
     ProcessWhitelisted,
+    DebloatEnabled,
+    DebloatDisabled,
 }
 
 impl RowHighlight {
@@ -916,6 +1019,8 @@ impl RowHighlight {
             RowHighlight::SpikeNet => (CLR_ROW_SPIKE_NET_FG, CLR_ROW_SPIKE_NET_BG),
             RowHighlight::ProcessHot => (CLR_ROW_PROC_HOT_FG, CLR_ROW_PROC_HOT_BG),
             RowHighlight::ProcessWhitelisted => (CLR_ROW_WHITELIST_FG, CLR_ROW_WHITELIST_BG),
+            RowHighlight::DebloatEnabled => (CLR_ROW_BOTTOM_FG, CLR_ROW_BOTTOM_BG),
+            RowHighlight::DebloatDisabled => (CLR_ROW_SPIKE_DISK_FG, CLR_ROW_SPIKE_DISK_BG),
         }
     }
 
@@ -930,7 +1035,122 @@ impl RowHighlight {
             RowHighlight::SpikeNet => CLR_ACCENT_AMBER_TEXT,
             RowHighlight::ProcessHot => CLR_ACCENT_CYAN_TEXT,
             RowHighlight::ProcessWhitelisted => CLR_ROW_WHITELIST_FG,
+            RowHighlight::DebloatEnabled => CLR_ACCENT_ORANGE,
+            RowHighlight::DebloatDisabled => CLR_ACCENT_GREEN,
         }
+    }
+}
+
+fn debloat_entry_highlight(entry: &DebloatServiceEntry) -> RowHighlight {
+    if entry.is_disabled() {
+        RowHighlight::DebloatDisabled
+    } else if entry.is_enabled_or_running() {
+        RowHighlight::DebloatEnabled
+    } else {
+        RowHighlight::Normal
+    }
+}
+
+fn stable_service_id(service_name: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in service_name.to_ascii_lowercase().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn debloat_fingerprint(entries: &[DebloatServiceEntry]) -> u64 {
+    let mut h: u64 = 0x84222325cbf29ce4;
+    for e in entries {
+        h ^= stable_service_id(&e.service_name);
+        h = h.wrapping_mul(0x100000001b3);
+        let reg_bits: u64 = match e.registry_disabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        h ^= (e.start_mode as u64) << 8
+            | (e.run_state as u64)
+            | ((e.kind as u64) << 16)
+            | (reg_bits << 20);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (entries.len() as u64)
+}
+
+fn debloat_toggle_menu_label(
+    lang: Lang,
+    kind: DebloatKind,
+    currently_enabled: bool,
+) -> &'static str {
+    match (kind, currently_enabled, lang) {
+        (DebloatKind::Service, true, Lang::Pl) => "Wyłącz usługę (Disabled + Stop)",
+        (DebloatKind::Service, true, Lang::En) => "Disable service (Disabled + Stop)",
+        (DebloatKind::Service, false, Lang::Pl) => "Włącz usługę (Auto + Start)",
+        (DebloatKind::Service, false, Lang::En) => "Enable service (Auto + Start)",
+        (DebloatKind::Registry, true, Lang::Pl) => "Wyłącz pozycję w rejestrze (zablokuj)",
+        (DebloatKind::Registry, true, Lang::En) => "Disable registry policy (block)",
+        (DebloatKind::Registry, false, Lang::Pl) => "Przywróć pozycję w rejestrze (domyślne)",
+        (DebloatKind::Registry, false, Lang::En) => "Restore registry policy (default)",
+    }
+}
+
+fn debloat_disable_all_privacy_label(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Pl => "Wyłącz całą telemetrię i zgody marketingowe Microsoft",
+        Lang::En => "Disable all Microsoft telemetry & marketing consents",
+    }
+}
+
+fn debloat_confirm_prompt(
+    lang: Lang,
+    kind: DebloatKind,
+    display_name: &str,
+    service_name: &str,
+    disable: bool,
+    requires_admin: bool,
+    impact: &str,
+) -> String {
+    let admin_note = match (requires_admin, lang) {
+        (true, Lang::Pl) => "\r\nUwaga: ta zmiana wymaga uruchomienia Idle Guardian jako Administrator.",
+        (true, Lang::En) => "\r\nNote: this change requires running Idle Guardian as Administrator.",
+        (false, Lang::Pl) => "\r\nUwaga: wpis rejestru bieżącego użytkownika (HKCU) — działa od razu bez uprawnień Administratora.",
+        (false, Lang::En) => "\r\nNote: current-user registry policy (HKCU) — applies immediately without Administrator privileges.",
+    };
+    match (kind, disable, lang) {
+        (DebloatKind::Service, true, Lang::Pl) => format!(
+            "Czy na pewno wyłączyć usługę „{}” ({})?\r\n\r\nUsługa zostanie zatrzymana i ustawiona na typ uruchomienia: Wyłączony (Disabled) — także po ponownym uruchomieniu komputera.\r\n\r\nCzego nie będzie po wyłączeniu:\r\n{}{}\r\n\r\nZmianę można w każdej chwili cofnąć opcją „Włącz usługę (Auto + Start)”.",
+            display_name, service_name, impact, admin_note
+        ),
+        (DebloatKind::Service, true, Lang::En) => format!(
+            "Disable the \"{}\" ({}) service?\r\n\r\nThe service will be stopped and its startup type set to Disabled — it stays disabled after reboot.\r\n\r\nWhat stops working when disabled:\r\n{}{}\r\n\r\nYou can revert anytime with \"Enable service (Auto + Start)\".",
+            display_name, service_name, impact, admin_note
+        ),
+        (DebloatKind::Service, false, Lang::Pl) => format!(
+            "Czy włączyć ponownie usługę „{}” ({})?\r\n\r\nTyp uruchomienia zostanie ustawiony na Automatyczny (Auto), a usługa zostanie uruchomiona.{}",
+            display_name, service_name, admin_note
+        ),
+        (DebloatKind::Service, false, Lang::En) => format!(
+            "Re-enable the \"{}\" ({}) service?\r\n\r\nIts startup type will be set to Automatic (Auto) and the service will be started.{}",
+            display_name, service_name, admin_note
+        ),
+        (DebloatKind::Registry, true, Lang::Pl) => format!(
+            "Czy na pewno wyłączyć pozycję rejestru „{}” ({})?\r\n\r\nW rejestrze Windows zostaną zapisane odpowiednie klucze blokujące tę funkcję / telemetrię / marketing.\r\n\r\nCzego nie będzie po wyłączeniu:\r\n{}{}\r\n\r\nZmianę można w każdej chwili cofnąć opcją „Przywróć pozycję w rejestrze (domyślne)”.",
+            display_name, service_name, impact, admin_note
+        ),
+        (DebloatKind::Registry, true, Lang::En) => format!(
+            "Disable the \"{}\" ({}) registry policy?\r\n\r\nThe corresponding Windows Registry keys will be set to block this telemetry / marketing feature.\r\n\r\nWhat stops working when disabled:\r\n{}{}\r\n\r\nYou can revert anytime with \"Restore registry policy (default)\".",
+            display_name, service_name, impact, admin_note
+        ),
+        (DebloatKind::Registry, false, Lang::Pl) => format!(
+            "Czy przywrócić domyślne ustawienia rejestru dla „{}” ({})?\r\n\r\nWartości blokujące w rejestrze Windows zostaną przywrócone do ustawień domyślnych.{}",
+            display_name, service_name, admin_note
+        ),
+        (DebloatKind::Registry, false, Lang::En) => format!(
+            "Restore default registry settings for \"{}\" ({})?\r\n\r\nThe blocking registry values will be reverted to Windows defaults.{}",
+            display_name, service_name, admin_note
+        ),
     }
 }
 
@@ -1145,6 +1365,20 @@ fn tab_columns(tab: ViewTab, lang: Lang) -> &'static [ColumnSpec] {
             ColumnSpec { title: "Remote IP:Port", min_px: 130, weight: 4, fmt: LVCFMT_LEFT },
             ColumnSpec { title: "Executable path", min_px: 140, weight: 6, fmt: LVCFMT_LEFT },
         ],
+        (ViewTab::Debloat, Lang::Pl) => &[
+            ColumnSpec { title: "Typ", min_px: 72, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Pozycja", min_px: 230, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Status", min_px: 218, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Do czego służy", min_px: 195, weight: 5, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Czego nie będzie po wyłączeniu", min_px: 205, weight: 5, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Debloat, Lang::En) => &[
+            ColumnSpec { title: "Type", min_px: 72, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Item", min_px: 230, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Status", min_px: 218, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Purpose", min_px: 195, weight: 5, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "If disabled", min_px: 205, weight: 5, fmt: LVCFMT_LEFT },
+        ],
     }
 }
 
@@ -1204,6 +1438,9 @@ enum ViewSignature {
         sec_bucket: u64,
         wl_fp: u64,
     },
+    Debloat {
+        fp: u64,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -1232,6 +1469,18 @@ struct HeaderSnapshot {
     spikes_count: usize,
     procs_count: usize,
     whitelist_count: usize,
+    debloat_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DebloatRowInfo {
+    kind: DebloatKind,
+    service_name: String,
+    display_name: String,
+    requires_admin: bool,
+    currently_enabled: bool,
+    actionable: bool,
+    impact: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1244,6 +1493,7 @@ struct PreparedRow {
     whitelist_key: String,
     raw_proc_name: String,
     raw_exe_path: String,
+    debloat: Option<DebloatRowInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1517,11 +1767,88 @@ impl Drop for GdiResources {
     }
 }
 
+struct ToolbarIcons {
+    arm: HBITMAP,
+    pause: HBITMAP,
+    save: HBITMAP,
+    whitelist: HBITMAP,
+}
+
+impl ToolbarIcons {
+    unsafe fn create_one(bgra: &[u8]) -> HBITMAP {
+        if bgra.len() != TOOLBAR_ICON_BYTES {
+            return null_mut();
+        }
+        let bmi = BITMAPINFO {
+            bmi_header: BITMAPINFOHEADER {
+                bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                bi_width: TOOLBAR_ICON_PX,
+                bi_height: -TOOLBAR_ICON_PX,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                bi_size_image: TOOLBAR_ICON_BYTES as u32,
+                ..BITMAPINFOHEADER::default()
+            },
+            bmi_colors: [0],
+        };
+        let mut bits: *mut c_void = null_mut();
+        let hbmp = CreateDIBSection(
+            null_mut(),
+            &bmi as *const BITMAPINFO as *const c_void,
+            DIB_RGB_COLORS,
+            &mut bits,
+            null_mut(),
+            0,
+        );
+        if hbmp.is_null() || bits.is_null() {
+            if !hbmp.is_null() {
+                let _ = DeleteObject(hbmp);
+            }
+            return null_mut();
+        }
+        std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, TOOLBAR_ICON_BYTES);
+        hbmp
+    }
+
+    unsafe fn create() -> Self {
+        Self {
+            arm: Self::create_one(ICON_ARM_BGRA),
+            pause: Self::create_one(ICON_PAUSE_BGRA),
+            save: Self::create_one(ICON_SAVE_BGRA),
+            whitelist: Self::create_one(ICON_WHITELIST_BGRA),
+        }
+    }
+
+    fn for_button(&self, id: usize) -> HBITMAP {
+        match id {
+            IDC_BTN_ARM => self.arm,
+            IDC_BTN_PAUSE => self.pause,
+            IDC_BTN_SAVE => self.save,
+            IDC_BTN_WHITELIST => self.whitelist,
+            _ => null_mut(),
+        }
+    }
+}
+
+impl Drop for ToolbarIcons {
+    fn drop(&mut self) {
+        unsafe {
+            for hbmp in [self.arm, self.pause, self.save, self.whitelist] {
+                if !hbmp.is_null() {
+                    let _ = DeleteObject(hbmp);
+                }
+            }
+        }
+    }
+}
+
 struct GuiState {
     ctx: Arc<SharedContext>,
     hinstance: HINSTANCE,
     dpi: i32,
     gdi: GdiResources,
+    icons: ToolbarIcons,
     hwnd: Cell<HWND>,
     hwnd_btn_arm: Cell<HWND>,
     hwnd_btn_pause: Cell<HWND>,
@@ -1533,6 +1860,7 @@ struct GuiState {
     hwnd_tab_inputs: Cell<HWND>,
     hwnd_tab_spikes: Cell<HWND>,
     hwnd_tab_procs: Cell<HWND>,
+    hwnd_tab_debloat: Cell<HWND>,
     hwnd_btn_lang_pl: Cell<HWND>,
     hwnd_btn_lang_en: Cell<HWND>,
     hwnd_list: Cell<HWND>,
@@ -1573,24 +1901,32 @@ impl GuiState {
     }
 
     fn inspector_height(&self) -> i32 {
-        self.scale(56)
-    }
-
-    fn window_title(lang: Lang) -> &'static str {
-        match lang {
-            Lang::Pl => {
-                "Idle Strażnik — Monitor Bezczynności, Kliknięć (Dotyk vs Program) i Skoków Zasobów"
-            }
-            Lang::En => {
-                "Idle Guardian — Idle, Click Origin (Touch vs Software) & Resource Spike Monitor"
-            }
+        if self.active_tab.get() == ViewTab::Debloat {
+            self.scale(112)
+        } else {
+            self.scale(56)
         }
     }
 
-    fn default_inspector_prompt(lang: Lang) -> &'static str {
+    fn window_title(lang: Lang) -> String {
         match lang {
-            Lang::Pl => "Inspektor szczegółów: kliknij dowolny wiersz w tabeli powyżej, aby wyświetlić i skopiować pełną ścieżkę .exe, identyfikator urządzenia HID, podejrzany proces lub adres IP:Port.",
-            Lang::En => "Detail Inspector: click any row above to inspect and copy the full .exe path, HID device ID, suspect process, or remote IP:Port.",
+            Lang::Pl => format!(
+                "{} v{} — Monitor bezczynności, kliknięć (Dotyk vs Program) i skoków zasobów",
+                APP_NAME, APP_VERSION
+            ),
+            Lang::En => format!(
+                "{} v{} — Idle, Click Origin (Touch vs Software) & Resource Spike Monitor",
+                APP_NAME, APP_VERSION
+            ),
+        }
+    }
+
+    fn default_inspector_prompt(lang: Lang, tab: ViewTab) -> &'static str {
+        match (tab, lang) {
+            (ViewTab::Debloat, Lang::Pl) => "Debloat: kliknij usługę lub wpis rejestru, aby zobaczyć pełny opis (do czego służy i czego nie będzie po wyłączeniu). PPM lub dwuklik → wyłącz / włącz pozycję lub wyłącz całą telemetrię i zgody marketingowe Microsoft (wpisy [Admin] wymagają uruchomienia jako Administrator).",
+            (ViewTab::Debloat, Lang::En) => "Debloat: click a service or registry policy to see its full description (purpose and what stops working when disabled). Right-click or double-click → disable / enable item or disable all Microsoft telemetry & marketing consents ([Admin] entries require Run as administrator).",
+            (_, Lang::Pl) => "Inspektor szczegółów: kliknij dowolny wiersz w tabeli powyżej, aby wyświetlić i skopiować pełną ścieżkę .exe, identyfikator urządzenia HID, podejrzany proces lub adres IP:Port.",
+            (_, Lang::En) => "Detail Inspector: click any row above to inspect and copy the full .exe path, HID device ID, suspect process, or remote IP:Port.",
         }
     }
 
@@ -1643,6 +1979,8 @@ impl GuiState {
         self.hwnd_tab_inputs.set(mk_owner_btn(IDC_TAB_INPUTS, true));
         self.hwnd_tab_spikes.set(mk_owner_btn(IDC_TAB_SPIKES, true));
         self.hwnd_tab_procs.set(mk_owner_btn(IDC_TAB_PROCS, true));
+        self.hwnd_tab_debloat
+            .set(mk_owner_btn(IDC_TAB_DEBLOAT, true));
         self.hwnd_btn_lang_pl
             .set(mk_owner_btn(IDC_BTN_LANG_PL, true));
         self.hwnd_btn_lang_en
@@ -1693,7 +2031,10 @@ impl GuiState {
             self.orig_list_wndproc.set(prev);
         }
 
-        let default_inspector = to_wide(Self::default_inspector_prompt(self.lang.get()));
+        let default_inspector = to_wide(Self::default_inspector_prompt(
+            self.lang.get(),
+            self.active_tab.get(),
+        ));
         let hwnd_ed = CreateWindowExW(
             0,
             edit_class.as_ptr(),
@@ -1746,19 +2087,19 @@ impl GuiState {
         let btn_h = tb_h - self.scale(6);
         let mut x = pad;
 
-        let arm_w = self.scale(120);
+        let arm_w = self.scale(160);
         let _ = MoveWindow(self.hwnd_btn_arm.get(), x, tb_y, arm_w, btn_h, 1);
         x += arm_w + gap;
 
-        let pause_w = self.scale(120);
+        let pause_w = self.scale(152);
         let _ = MoveWindow(self.hwnd_btn_pause.get(), x, tb_y, pause_w, btn_h, 1);
         x += pause_w + gap;
 
-        let save_w = self.scale(126);
+        let save_w = self.scale(150);
         let _ = MoveWindow(self.hwnd_btn_save.get(), x, tb_y, save_w, btn_h, 1);
         x += save_w + gap;
 
-        let wl_w = self.scale(118);
+        let wl_w = self.scale(138);
         let _ = MoveWindow(self.hwnd_btn_whitelist.get(), x, tb_y, wl_w, btn_h, 1);
 
         let chk_moves_w = self.scale(152);
@@ -1826,23 +2167,36 @@ impl GuiState {
         };
 
         let max_tabs_right = (right_controls_left - self.scale(8)).max(pad + self.scale(300));
-        let avail_tabs_w = max_tabs_right - pad - self.scale(8);
-        let desired_sum = self.scale(200) + self.scale(268) + self.scale(174);
-        let (t1_w, t2_w, t3_w) = if avail_tabs_w >= desired_sum {
-            (self.scale(200), self.scale(268), self.scale(174))
+        let tab_gap = self.scale(4);
+        let avail_tabs_w = max_tabs_right - pad - 3 * tab_gap;
+        let desired = [
+            self.scale(190),
+            self.scale(262),
+            self.scale(168),
+            self.scale(120),
+        ];
+        let desired_sum: i32 = desired.iter().sum();
+        let widths: [i32; 4] = if avail_tabs_w >= desired_sum {
+            desired
         } else {
-            let t1 = (avail_tabs_w * 200) / desired_sum;
-            let t2 = (avail_tabs_w * 268) / desired_sum;
-            let t3 = (avail_tabs_w - t1 - t2).max(self.scale(90));
-            (t1, t2, t3)
+            let t1 = (avail_tabs_w * desired[0]) / desired_sum;
+            let t2 = (avail_tabs_w * desired[1]) / desired_sum;
+            let t3 = (avail_tabs_w * desired[2]) / desired_sum;
+            let t4 = (avail_tabs_w - t1 - t2 - t3).max(self.scale(80));
+            [t1, t2, t3, t4]
         };
 
         let mut tx = pad;
-        let _ = MoveWindow(self.hwnd_tab_inputs.get(), tx, tab_y, t1_w, tab_item_h, 1);
-        tx += t1_w + self.scale(4);
-        let _ = MoveWindow(self.hwnd_tab_spikes.get(), tx, tab_y, t2_w, tab_item_h, 1);
-        tx += t2_w + self.scale(4);
-        let _ = MoveWindow(self.hwnd_tab_procs.get(), tx, tab_y, t3_w, tab_item_h, 1);
+        let tab_hwnds = [
+            self.hwnd_tab_inputs.get(),
+            self.hwnd_tab_spikes.get(),
+            self.hwnd_tab_procs.get(),
+            self.hwnd_tab_debloat.get(),
+        ];
+        for (tab_hwnd, tw) in tab_hwnds.iter().zip(widths.iter()) {
+            let _ = MoveWindow(*tab_hwnd, tx, tab_y, *tw, tab_item_h, 1);
+            tx += *tw + tab_gap;
+        }
 
         // Main ListView (1px inset inside painted #30363D frame) & Bottom Detail Inspector Strip
         let lv_top = hdr_h + tb_h + tab_h + self.scale(2);
@@ -2068,6 +2422,7 @@ impl GuiState {
             whitelist_key,
             raw_proc_name: ev.target_process.clone(),
             raw_exe_path: String::new(),
+            debloat: None,
         }
     }
 
@@ -2164,6 +2519,7 @@ impl GuiState {
             whitelist_key,
             raw_proc_name: sp.process_name.clone(),
             raw_exe_path: sp.exe_path.clone(),
+            debloat: None,
         }
     }
 
@@ -2294,7 +2650,105 @@ impl GuiState {
             whitelist_key,
             raw_proc_name: p.name.clone(),
             raw_exe_path: p.exe_path.clone(),
+            debloat: None,
         }
+    }
+
+    fn prepare_debloat_row(entry: &DebloatServiceEntry, lang: Lang) -> PreparedRow {
+        let highlight = debloat_entry_highlight(entry);
+        let kind_col = entry.kind.label(lang).to_string();
+        let base_name = if entry.display_name.is_empty() {
+            entry.service_name.clone()
+        } else {
+            entry.display_name.clone()
+        };
+        let item_col = if entry.requires_admin {
+            format!("{} [Admin]", base_name)
+        } else {
+            base_name.clone()
+        };
+        let status = entry.status_label(lang);
+        let purpose = entry.purpose_for(lang).to_string();
+        let impact = entry.impact_for(lang).to_string();
+        let admin_hint = match (entry.requires_admin, lang) {
+            (true, Lang::Pl) => "Wymaga uruchomienia jako Administrator",
+            (true, Lang::En) => "Requires Run as administrator",
+            (false, Lang::Pl) => "Nie wymaga Administratora (HKCU)",
+            (false, Lang::En) => "No admin required (HKCU)",
+        };
+
+        let full_inspector = match lang {
+            Lang::Pl => format!(
+                "{}: {}  [ID: {}]  |  Status: {}  |  {}\r\nDo czego służy: {}\r\nCzego nie będzie po wyłączeniu: {}\r\nAkcje: PPM lub dwuklik → wyłącz / włącz pozycję  |  PPM → „Wyłącz całą telemetrię i zgody marketingowe Microsoft”.",
+                kind_col, base_name, entry.service_name, status, admin_hint, purpose, impact
+            ),
+            Lang::En => format!(
+                "{}: {}  [ID: {}]  |  Status: {}  |  {}\r\nPurpose: {}\r\nIf disabled: {}\r\nActions: right-click or double-click → disable / enable item  |  right-click → \"Disable all Microsoft telemetry & marketing consents\".",
+                kind_col, base_name, entry.service_name, status, admin_hint, purpose, impact
+            ),
+        };
+
+        let copy_fields = match lang {
+            Lang::Pl => vec![
+                ("Typ".to_string(), kind_col.clone()),
+                ("Pozycja".to_string(), base_name.clone()),
+                ("ID / Klucz".to_string(), entry.service_name.clone()),
+                ("Status".to_string(), status.clone()),
+                ("Do czego służy".to_string(), purpose.clone()),
+                ("Czego nie będzie po wyłączeniu".to_string(), impact.clone()),
+            ],
+            Lang::En => vec![
+                ("Type".to_string(), kind_col.clone()),
+                ("Item".to_string(), base_name.clone()),
+                ("ID / Key".to_string(), entry.service_name.clone()),
+                ("Status".to_string(), status.clone()),
+                ("Purpose".to_string(), purpose.clone()),
+                ("If disabled".to_string(), impact.clone()),
+            ],
+        };
+
+        let currently_enabled = !entry.is_disabled() && entry.is_enabled_or_running();
+        let actionable = entry.is_disabled() || entry.is_enabled_or_running();
+
+        PreparedRow {
+            entity_id: stable_service_id(&entry.service_name),
+            highlight,
+            cells: vec![kind_col, item_col, status, purpose, impact.clone()],
+            detail_text: full_inspector,
+            copy_fields,
+            whitelist_key: String::new(),
+            raw_proc_name: entry.service_name.clone(),
+            raw_exe_path: String::new(),
+            debloat: Some(DebloatRowInfo {
+                kind: entry.kind,
+                service_name: entry.service_name.clone(),
+                display_name: base_name,
+                requires_admin: entry.requires_admin,
+                currently_enabled,
+                actionable,
+                impact,
+            }),
+        }
+    }
+
+    fn build_frozen_debloat_rows(
+        frozen_ids: &[u64],
+        prev_rows: &[PreparedRow],
+        live_entries: &[DebloatServiceEntry],
+        lang: Lang,
+    ) -> Vec<PreparedRow> {
+        let mut out = Vec::with_capacity(frozen_ids.len());
+        for &eid in frozen_ids {
+            if let Some(entry) = live_entries
+                .iter()
+                .find(|e| stable_service_id(&e.service_name) == eid)
+            {
+                out.push(Self::prepare_debloat_row(entry, lang));
+            } else if let Some(prev) = prev_rows.iter().find(|r| r.entity_id == eid) {
+                out.push(prev.clone());
+            }
+        }
+        out
     }
 
     fn build_frozen_input_rows(
@@ -2403,7 +2857,7 @@ impl GuiState {
             (
                 prev.paused,
                 prev.is_pinned,
-                (prev.inputs_count, prev.spikes_count, prev.procs_count),
+                (prev.inputs_count, prev.spikes_count, prev.procs_count, prev.debloat_count),
                 prev.whitelist_count,
                 (
                     prev.only_idle_filter,
@@ -2463,6 +2917,7 @@ impl GuiState {
                 spikes_count: spikes_matching,
                 procs_count,
                 whitelist_count: wl_count,
+                debloat_count: st.debloat_services.len(),
             };
 
             let new_sig = match tab {
@@ -2495,6 +2950,9 @@ impl GuiState {
                         wl_fp,
                     }
                 }
+                ViewTab::Debloat => ViewSignature::Debloat {
+                    fp: debloat_fingerprint(&st.debloat_services),
+                },
             };
 
             let rows = if let Some(pin) = active_pin {
@@ -2545,6 +3003,21 @@ impl GuiState {
                             None
                         }
                     }
+                    ViewTab::Debloat => {
+                        if force_table || new_sig != last_sig {
+                            Some((
+                                new_sig,
+                                Self::build_frozen_debloat_rows(
+                                    &pin.frozen_row_ids,
+                                    &prev_rows_for_freeze,
+                                    &st.debloat_services,
+                                    lang,
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                 }
             } else if force_table || new_sig != last_sig {
                 let built: Vec<PreparedRow> = match tab {
@@ -2577,6 +3050,11 @@ impl GuiState {
                             Self::prepare_process_row(p, is_wl, lang)
                         })
                         .collect(),
+                    ViewTab::Debloat => st
+                        .debloat_services
+                        .iter()
+                        .map(|e| Self::prepare_debloat_row(e, lang))
+                        .collect(),
                 };
                 Some((new_sig, built))
             } else {
@@ -2590,6 +3068,7 @@ impl GuiState {
             new_snap.inputs_count,
             new_snap.spikes_count,
             new_snap.procs_count,
+            new_snap.debloat_count,
         );
         let new_wl_count = new_snap.whitelist_count;
         let new_is_pinned = new_snap.is_pinned;
@@ -2631,6 +3110,7 @@ impl GuiState {
             let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_tab_debloat.get(), null(), 0);
         }
         if force_table {
             let _ = InvalidateRect(self.hwnd_btn_arm.get(), null(), 0);
@@ -3435,6 +3915,106 @@ impl GuiState {
         let _ = SelectObject(hdc, old_pen);
     }
 
+    unsafe fn draw_icon_label_button(
+        &self,
+        hdc: HDC,
+        rc: RECT,
+        id: usize,
+        label: &str,
+        text_clr: u32,
+        pressed: bool,
+    ) {
+        let _ = SelectObject(hdc, self.gdi.font_bold);
+        let _ = SetTextColor(hdc, text_clr);
+        let wide = to_wide(label);
+
+        let icon_bmp = self.icons.for_button(id);
+        let icon_sz = self.scale(TOOLBAR_ICON_PX);
+        let left_pad = self.scale(8);
+        let icon_gap = self.scale(6);
+        let right_pad = self.scale(6);
+        let press_off = if pressed { 1 } else { 0 };
+
+        if icon_bmp.is_null() {
+            let mut text_rc = RECT {
+                left: rc.left + press_off,
+                top: rc.top + press_off,
+                right: rc.right + press_off,
+                bottom: rc.bottom + press_off,
+            };
+            let _ = DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                -1,
+                &mut text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            return;
+        }
+
+        // Measure label so the [icon + gap + label] group is centered when it fits
+        let mut calc_rc = RECT {
+            left: 0,
+            top: 0,
+            right: (rc.right - rc.left).max(1),
+            bottom: (rc.bottom - rc.top).max(1),
+        };
+        let _ = DrawTextW(
+            hdc,
+            wide.as_ptr(),
+            -1,
+            &mut calc_rc,
+            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+        let text_w = (calc_rc.right - calc_rc.left).max(0);
+        let group_w = icon_sz + icon_gap + text_w;
+        let btn_w = rc.right - rc.left;
+        let start_x = rc.left + ((btn_w - group_w) / 2).max(left_pad) + press_off;
+        let icon_y = rc.top + ((rc.bottom - rc.top) - icon_sz) / 2 + press_off;
+
+        let mem_dc = CreateCompatibleDC(hdc);
+        if !mem_dc.is_null() {
+            let old_bmp = SelectObject(mem_dc, icon_bmp);
+            let blend = BLENDFUNCTION {
+                blend_op: AC_SRC_OVER,
+                blend_flags: 0,
+                source_constant_alpha: 255,
+                alpha_format: AC_SRC_ALPHA,
+            };
+            let _ = AlphaBlend(
+                hdc,
+                start_x,
+                icon_y,
+                icon_sz,
+                icon_sz,
+                mem_dc,
+                0,
+                0,
+                TOOLBAR_ICON_PX,
+                TOOLBAR_ICON_PX,
+                blend,
+            );
+            let _ = SelectObject(mem_dc, old_bmp);
+            let _ = DeleteDC(mem_dc);
+        }
+
+        let mut text_rc = RECT {
+            left: start_x + icon_sz + icon_gap,
+            top: rc.top + press_off,
+            right: rc.right - right_pad,
+            bottom: rc.bottom + press_off,
+        };
+        if text_rc.right > text_rc.left {
+            let _ = DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                -1,
+                &mut text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
     unsafe fn on_draw_item(&self, dis: &DRAWITEMSTRUCT) -> LRESULT {
         let hdc = dis.hdc;
         let rc = dis.rc_item;
@@ -3509,17 +4089,7 @@ impl GuiState {
 
                 let _ = FillRect(hdc, &rc, bg_br);
                 let _ = FrameRect(hdc, &rc, border_br);
-                let _ = SelectObject(hdc, self.gdi.font_bold);
-                let _ = SetTextColor(hdc, text_clr);
-                let wide = to_wide(label);
-                let mut text_rc = rc;
-                let _ = DrawTextW(
-                    hdc,
-                    wide.as_ptr(),
-                    -1,
-                    &mut text_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                );
+                self.draw_icon_label_button(hdc, rc, id, label, text_clr, pressed);
                 1
             }
 
@@ -3549,17 +4119,7 @@ impl GuiState {
 
                 let _ = FillRect(hdc, &rc, bg_br);
                 let _ = FrameRect(hdc, &rc, border_br);
-                let _ = SelectObject(hdc, self.gdi.font_bold);
-                let _ = SetTextColor(hdc, text_clr);
-                let wide = to_wide(&label);
-                let mut text_rc = rc;
-                let _ = DrawTextW(
-                    hdc,
-                    wide.as_ptr(),
-                    -1,
-                    &mut text_rc,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
+                self.draw_icon_label_button(hdc, rc, id, &label, text_clr, pressed);
                 1
             }
 
@@ -3677,8 +4237,12 @@ impl GuiState {
                 1
             }
 
-            IDC_TAB_INPUTS | IDC_TAB_SPIKES | IDC_TAB_PROCS => {
+            IDC_TAB_INPUTS | IDC_TAB_SPIKES | IDC_TAB_PROCS | IDC_TAB_DEBLOAT => {
                 let (tab_kind, title) = match (id, lang) {
+                    (IDC_TAB_DEBLOAT, _) => (
+                        ViewTab::Debloat,
+                        format!("Debloat ({})", snap.debloat_count),
+                    ),
                     (IDC_TAB_INPUTS, Lang::Pl) => (
                         ViewTab::Inputs,
                         format!("Kliknięcia i Mysz ({})", snap.inputs_count),
@@ -3858,6 +4422,8 @@ impl GuiState {
                         RowHighlight::SpikeNet => self.gdi.br_row_spike_net,
                         RowHighlight::ProcessHot => self.gdi.br_row_proc_hot,
                         RowHighlight::ProcessWhitelisted => self.gdi.br_row_whitelist,
+                        RowHighlight::DebloatEnabled => self.gdi.br_row_bottom,
+                        RowHighlight::DebloatDisabled => self.gdi.br_row_spike_disk,
                     }
                 };
                 let _ = FillRect(hdc, &rc, bg_br);
@@ -3875,6 +4441,8 @@ impl GuiState {
                         RowHighlight::SpikeNet => Some(self.gdi.br_accent_amber),
                         RowHighlight::ProcessHot => Some(self.gdi.br_accent_blue_hot),
                         RowHighlight::ProcessWhitelisted => Some(self.gdi.br_border_light),
+                        RowHighlight::DebloatEnabled => Some(self.gdi.br_accent_amber),
+                        RowHighlight::DebloatDisabled => Some(self.gdi.br_accent_green),
                     }
                 };
                 if let Some(abr) = accent_br {
@@ -3981,6 +4549,23 @@ impl GuiState {
                         (ViewTab::Processes, 2) if hl == RowHighlight::ProcessHot => {
                             (self.gdi.font_bold, CLR_ACCENT_CYAN_TEXT)
                         }
+                        (ViewTab::Debloat, 0) => {
+                            let kind_clr = if text == "Rejestr" || text == "Registry" {
+                                CLR_ACCENT_PURPLE_TEXT
+                            } else {
+                                CLR_ACCENT_CYAN_TEXT
+                            };
+                            (self.gdi.font_bold, kind_clr)
+                        }
+                        (ViewTab::Debloat, 1) => (self.gdi.font_bold, CLR_TEXT_PRIMARY),
+                        (ViewTab::Debloat, 2) => (
+                            self.gdi.font_bold,
+                            match hl {
+                                RowHighlight::DebloatEnabled => CLR_ACCENT_ORANGE,
+                                RowHighlight::DebloatDisabled => CLR_ACCENT_GREEN,
+                                _ => CLR_TEXT_SECONDARY,
+                            },
+                        ),
                         _ => (
                             self.gdi.font_ui,
                             if selected {
@@ -4076,6 +4661,7 @@ impl GuiState {
             IDC_TAB_INPUTS => self.switch_tab(ViewTab::Inputs),
             IDC_TAB_SPIKES => self.switch_tab(ViewTab::Spikes),
             IDC_TAB_PROCS => self.switch_tab(ViewTab::Processes),
+            IDC_TAB_DEBLOAT => self.switch_tab(ViewTab::Debloat),
             IDC_BTN_LANG_PL => self.set_language(Lang::Pl),
             IDC_BTN_LANG_EN => self.set_language(Lang::En),
             _ => {}
@@ -4090,7 +4676,7 @@ impl GuiState {
 
         let hwnd = self.hwnd.get();
         if !hwnd.is_null() {
-            let wide_title = to_wide(Self::window_title(lang));
+            let wide_title = to_wide(&Self::window_title(lang));
             let _ = SetWindowTextW(hwnd, wide_title.as_ptr());
         }
 
@@ -4098,7 +4684,7 @@ impl GuiState {
         self.refresh_ui(true);
 
         if self.table_meta.borrow().selected_id.is_none() {
-            self.set_inspector_text(Self::default_inspector_prompt(lang));
+            self.set_inspector_text(Self::default_inspector_prompt(lang, self.active_tab.get()));
         }
 
         let _ = InvalidateRect(self.hwnd_btn_arm.get(), null(), 0);
@@ -4111,6 +4697,7 @@ impl GuiState {
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_debloat.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_lang_pl.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_lang_en.get(), null(), 0);
     }
@@ -4125,14 +4712,22 @@ impl GuiState {
             meta.selected_id = None;
             meta.pinned = None;
         }
+        if tab == ViewTab::Debloat && !self.preview_mode {
+            crate::debloat::refresh_debloat_services(&self.ctx);
+        }
         self.inspector_override_until_ms.set(0);
         self.layout_children();
-        self.set_inspector_text(Self::default_inspector_prompt(self.lang.get()));
+        self.set_inspector_text(Self::default_inspector_prompt(self.lang.get(), tab));
         self.rebuild_listview_columns();
         self.refresh_ui(true);
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_null() {
+            let _ = InvalidateRect(hwnd, null(), 0);
+        }
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_debloat.get(), null(), 0);
     }
 
     unsafe fn hittest_listview_row(&self, client_pt: POINT) -> Option<usize> {
@@ -4321,7 +4916,10 @@ impl GuiState {
             self.set_inspector_feedback(msg);
         } else if clear_selection {
             self.inspector_override_until_ms.set(0);
-            self.set_inspector_text(Self::default_inspector_prompt(self.lang.get()));
+            self.set_inspector_text(Self::default_inspector_prompt(
+                self.lang.get(),
+                self.active_tab.get(),
+            ));
         }
 
         let hwnd = self.hwnd.get();
@@ -4346,6 +4944,35 @@ impl GuiState {
         }
 
         let full_row_str = format_full_row_clipboard(&row.cells);
+
+        if let Some(info) = &row.debloat {
+            let toggle_lbl = to_wide(debloat_toggle_menu_label(
+                lang,
+                info.kind,
+                info.currently_enabled,
+            ));
+            let toggle_flags = if info.actionable {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED | MF_DISABLED
+            };
+            let _ = AppendMenuW(hmenu, toggle_flags, CMD_DEBLOAT_TOGGLE, toggle_lbl.as_ptr());
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            let disable_all_lbl = to_wide(debloat_disable_all_privacy_label(lang));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_DEBLOAT_DISABLE_ALL_PRIVACY,
+                disable_all_lbl.as_ptr(),
+            );
+            let refresh_lbl = to_wide(match lang {
+                Lang::Pl => "Odśwież status",
+                Lang::En => "Refresh status",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_DEBLOAT_REFRESH, refresh_lbl.as_ptr());
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        }
+
         let copy_full_lbl = to_wide(match lang {
             Lang::Pl => "Kopiuj cały wiersz",
             Lang::En => "Copy full row",
@@ -4473,22 +5100,256 @@ impl GuiState {
             }
         } else if cmd == CMD_UNPIN_ROW {
             self.unpin_and_resume(false);
+        } else if cmd == CMD_DEBLOAT_TOGGLE {
+            if let Some(info) = &row.debloat {
+                self.confirm_and_toggle_service(info);
+            }
+        } else if cmd == CMD_DEBLOAT_DISABLE_ALL_PRIVACY {
+            self.confirm_and_disable_all_privacy_marketing();
+        } else if cmd == CMD_DEBLOAT_REFRESH {
+            self.refresh_debloat_now(true);
+        }
+    }
+
+    unsafe fn refresh_debloat_now(&self, announce: bool) {
+        if !self.preview_mode {
+            crate::debloat::refresh_debloat_services(&self.ctx);
+        }
+        self.refresh_ui(true);
+        if announce {
+            let count = self
+                .ctx
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .debloat_services
+                .len();
+            let msg = match self.lang.get() {
+                Lang::Pl => format!("✓ Odświeżono status pozycji Debloat ({}).", count),
+                Lang::En => format!("✓ Refreshed Debloat item status ({}).", count),
+            };
+            self.set_inspector_feedback(&msg);
+        }
+    }
+
+    unsafe fn confirm_and_disable_all_privacy_marketing(&self) {
+        let lang = self.lang.get();
+        let caption = to_wide(&format!("{} — Debloat", APP_NAME));
+        let prompt = match lang {
+            Lang::Pl => "Czy na pewno wyłączyć całą telemetrię i zgody marketingowe Microsoft?\r\n\r\nZostaną zablokowane:\r\n• Usługi telemetrii Windows (DiagTrack, dmwappushservice, DiagSvc, WerSvc)\r\n• Poziom telemetrii i diagnostyki Microsoft (AllowTelemetry)\r\n• Identyfikator reklamowy (Advertising ID) i dopasowane reklamy\r\n• Spersonalizowane wskazówki (Tailored Experiences) i sugestie w menu Start / Ustawieniach / ekranie blokady\r\n• Zapytania o opinie (Feedback), śledzenie uruchamiania aplikacji, Windows Copilot i Recall\r\n\r\nWpisy bieżącego użytkownika (HKCU) zadziałają od razu; pozycje [Admin] (HKLM i usługi) wymagają uruchomienia Idle Guardian jako Administrator.\r\nKażdą pozycję można później osobno przywrócić.",
+            Lang::En => "Disable all Microsoft telemetry and marketing consents?\r\n\r\nThis will block:\r\n• Windows telemetry services (DiagTrack, dmwappushservice, DiagSvc, WerSvc)\r\n• Diagnostic data & telemetry policy (AllowTelemetry)\r\n• Advertising ID & targeted ads\r\n• Tailored Experiences and Start Menu / Settings / Lock Screen recommendations\r\n• Feedback prompts, app launch tracking, Windows Copilot, and Recall\r\n\r\nCurrent-user (HKCU) entries apply immediately; [Admin] entries (HKLM & services) require running Idle Guardian as Administrator.\r\nEvery item can be individually restored later.",
+        };
+        let wide_prompt = to_wide(prompt);
+        let answer = MessageBoxW(
+            self.hwnd.get(),
+            wide_prompt.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        if answer != IDYES {
+            return;
+        }
+
+        let (ok_count, fail_count, summary) = if self.preview_mode {
+            let mut disabled_n = 0usize;
+            {
+                let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in &mut st.debloat_services {
+                    if entry.is_privacy_marketing
+                        && entry.start_mode != ServiceStartMode::NotInstalled
+                    {
+                        entry.start_mode = ServiceStartMode::Disabled;
+                        entry.run_state = ServiceRunState::Stopped;
+                        if entry.kind == DebloatKind::Registry {
+                            entry.registry_disabled = Some(true);
+                        }
+                        disabled_n += 1;
+                    }
+                }
+            }
+            let msg = match lang {
+                Lang::Pl => format!(
+                    "(Tryb podglądu — symulacja, system nie został zmieniony) Wyłączono {} pozycji telemetrii i zgód marketingowych Microsoft.",
+                    disabled_n
+                ),
+                Lang::En => format!(
+                    "(Preview mode — simulated, system unchanged) Disabled {} Microsoft telemetry & marketing consent items.",
+                    disabled_n
+                ),
+            };
+            (disabled_n, 0usize, msg)
+        } else {
+            let res = crate::debloat::disable_all_privacy_marketing(lang);
+            crate::debloat::refresh_debloat_services(&self.ctx);
+            res
+        };
+
+        self.refresh_ui(true);
+        let prefix = if fail_count == 0 { "✓" } else { "!" };
+        self.set_inspector_feedback(&format!("{} {}", prefix, summary));
+        let icon = if fail_count == 0 && ok_count > 0 {
+            MB_ICONINFORMATION
+        } else {
+            MB_ICONWARNING
+        };
+        let wide_summary = to_wide(&summary);
+        let _ = MessageBoxW(
+            self.hwnd.get(),
+            wide_summary.as_ptr(),
+            caption.as_ptr(),
+            icon,
+        );
+    }
+
+    unsafe fn confirm_and_toggle_service(&self, info: &DebloatRowInfo) {
+        let lang = self.lang.get();
+        let caption = to_wide(&format!("{} — Debloat", APP_NAME));
+
+        if !info.actionable {
+            let msg = match lang {
+                Lang::Pl => format!(
+                    "Pozycja „{}” ({}) nie jest zainstalowana w tym systemie lub jej status jest nieznany — brak dostępnej akcji.",
+                    info.display_name, info.service_name
+                ),
+                Lang::En => format!(
+                    "The \"{}\" ({}) item is not installed on this system or its status is unknown — no action available.",
+                    info.display_name, info.service_name
+                ),
+            };
+            let wide_msg = to_wide(&msg);
+            let _ = MessageBoxW(
+                self.hwnd.get(),
+                wide_msg.as_ptr(),
+                caption.as_ptr(),
+                MB_ICONINFORMATION,
+            );
+            return;
+        }
+
+        let disable = info.currently_enabled;
+        let prompt = debloat_confirm_prompt(
+            lang,
+            info.kind,
+            &info.display_name,
+            &info.service_name,
+            disable,
+            info.requires_admin,
+            &info.impact,
+        );
+        let wide_prompt = to_wide(&prompt);
+        let answer = MessageBoxW(
+            self.hwnd.get(),
+            wide_prompt.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION,
+        );
+        if answer != IDYES {
+            return;
+        }
+
+        let result: Result<String, String> = if self.preview_mode {
+            {
+                let mut st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = st
+                    .debloat_services
+                    .iter_mut()
+                    .find(|e| e.service_name.eq_ignore_ascii_case(&info.service_name))
+                {
+                    if disable {
+                        entry.start_mode = ServiceStartMode::Disabled;
+                        entry.run_state = ServiceRunState::Stopped;
+                        if entry.kind == DebloatKind::Registry {
+                            entry.registry_disabled = Some(true);
+                        }
+                    } else {
+                        entry.start_mode = ServiceStartMode::Auto;
+                        entry.run_state = ServiceRunState::Running;
+                        if entry.kind == DebloatKind::Registry {
+                            entry.registry_disabled = Some(false);
+                        }
+                    }
+                }
+            }
+            let kind_lbl = info.kind.label(lang);
+            Ok(match (disable, lang) {
+                (true, Lang::Pl) => format!(
+                    "(Tryb podglądu — symulacja, system nie został zmieniony) {}: {} — wyłączono.",
+                    kind_lbl, info.service_name
+                ),
+                (true, Lang::En) => format!(
+                    "(Preview mode — simulated, system unchanged) {}: {} — disabled.",
+                    kind_lbl, info.service_name
+                ),
+                (false, Lang::Pl) => format!(
+                    "(Tryb podglądu — symulacja, system nie został zmieniony) {}: {} — włączono.",
+                    kind_lbl, info.service_name
+                ),
+                (false, Lang::En) => format!(
+                    "(Preview mode — simulated, system unchanged) {}: {} — enabled.",
+                    kind_lbl, info.service_name
+                ),
+            })
+        } else {
+            crate::debloat::set_service_disabled(&info.service_name, disable, lang)
+        };
+
+        if !self.preview_mode {
+            crate::debloat::refresh_debloat_services(&self.ctx);
+        }
+        self.refresh_ui(true);
+
+        match result {
+            Ok(msg) => {
+                self.set_inspector_feedback(&format!("✓ {}", msg));
+            }
+            Err(err) => {
+                self.set_inspector_feedback(&format!("✕ {}", err));
+                let wide_err = to_wide(&err);
+                let _ = MessageBoxW(
+                    self.hwnd.get(),
+                    wide_err.as_ptr(),
+                    caption.as_ptr(),
+                    MB_ICONWARNING,
+                );
+            }
         }
     }
 
     unsafe fn show_empty_area_context_menu(&self, screen_x: i32, screen_y: i32) {
-        if self.table_meta.borrow().pinned.is_none() {
+        let is_debloat = self.active_tab.get() == ViewTab::Debloat;
+        let is_pinned = self.table_meta.borrow().pinned.is_some();
+        if !is_debloat && !is_pinned {
             return;
         }
         let hmenu = CreatePopupMenu();
         if hmenu.is_null() {
             return;
         }
-        let unpin_lbl = to_wide(match self.lang.get() {
-            Lang::Pl => "Odepnij wiersz (wznów listę)",
-            Lang::En => "Unpin row (resume list)",
-        });
-        let _ = AppendMenuW(hmenu, MF_STRING, CMD_UNPIN_ROW, unpin_lbl.as_ptr());
+        let lang = self.lang.get();
+        if is_debloat {
+            let disable_all_lbl = to_wide(debloat_disable_all_privacy_label(lang));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                CMD_DEBLOAT_DISABLE_ALL_PRIVACY,
+                disable_all_lbl.as_ptr(),
+            );
+            let refresh_lbl = to_wide(match lang {
+                Lang::Pl => "Odśwież status",
+                Lang::En => "Refresh status",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_DEBLOAT_REFRESH, refresh_lbl.as_ptr());
+        }
+        if is_pinned {
+            if is_debloat {
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            }
+            let unpin_lbl = to_wide(match lang {
+                Lang::Pl => "Odepnij wiersz (wznów listę)",
+                Lang::En => "Unpin row (resume list)",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_UNPIN_ROW, unpin_lbl.as_ptr());
+        }
         let cmd = TrackPopupMenuEx(
             hmenu,
             TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -4500,6 +5361,10 @@ impl GuiState {
         let _ = DestroyMenu(hmenu);
         if cmd == CMD_UNPIN_ROW {
             self.unpin_and_resume(true);
+        } else if cmd == CMD_DEBLOAT_DISABLE_ALL_PRIVACY {
+            self.confirm_and_disable_all_privacy_marketing();
+        } else if cmd == CMD_DEBLOAT_REFRESH {
+            self.refresh_debloat_now(true);
         }
     }
 
@@ -4636,6 +5501,12 @@ impl GuiState {
                                     (ViewTab::Processes, Lang::En) => {
                                         "Collecting active processes snapshot..."
                                     }
+                                    (ViewTab::Debloat, Lang::Pl) => {
+                                        "Wczytywanie statusu usług Windows (Debloat)..."
+                                    }
+                                    (ViewTab::Debloat, Lang::En) => {
+                                        "Loading Windows service status (Debloat)..."
+                                    }
                                 };
                                 let _ = SetBkMode(lvcd.nmcd.hdc, TRANSPARENT);
                                 let _ = SelectObject(lvcd.nmcd.hdc, self.gdi.font_ui);
@@ -4697,6 +5568,17 @@ impl GuiState {
                 if let Some(idx) = hit_idx {
                     self.select_single_listview_row(idx);
                     let _ = self.pin_row_at_index(idx);
+                    if nmhdr.code == NM_DBLCLK && self.active_tab.get() == ViewTab::Debloat {
+                        let info_opt = self
+                            .table_meta
+                            .borrow()
+                            .rows
+                            .get(idx)
+                            .and_then(|r| r.debloat.clone());
+                        if let Some(info) = info_opt {
+                            self.confirm_and_toggle_service(&info);
+                        }
+                    }
                 } else {
                     self.unpin_and_resume(true);
                 }
@@ -4849,7 +5731,7 @@ impl GuiState {
         .collect();
         let def_ext = to_wide("txt");
         let dlg_title = to_wide(match lang {
-            Lang::Pl => "Zapisz raport diagnostyczny — Idle Strażnik",
+            Lang::Pl => "Zapisz raport diagnostyczny — Idle Guardian",
             Lang::En => "Save diagnostic report — Idle Guardian",
         });
 
@@ -4894,7 +5776,7 @@ impl GuiState {
         };
 
         let caption = to_wide(match lang {
-            Lang::Pl => "Idle Strażnik — Raport diagnostyczny",
+            Lang::Pl => "Idle Guardian — Raport diagnostyczny",
             Lang::En => "Idle Guardian — Diagnostic Report",
         });
         match std::fs::write(&chosen_path, normalized.as_bytes()) {
@@ -5037,7 +5919,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_GETMINMAXINFO => {
             if l_param != 0 {
                 let mmi = &mut *(l_param as *mut MINMAXINFO);
-                mmi.pt_min_track_size.x = state.scale(860);
+                mmi.pt_min_track_size.x = state.scale(980);
                 mmi.pt_min_track_size.y = state.scale(540);
             }
             0
@@ -5230,6 +6112,7 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             hinstance,
             dpi,
             gdi,
+            icons: ToolbarIcons::create(),
             hwnd: Cell::new(null_mut()),
             hwnd_btn_arm: Cell::new(null_mut()),
             hwnd_btn_pause: Cell::new(null_mut()),
@@ -5241,6 +6124,7 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             hwnd_tab_inputs: Cell::new(null_mut()),
             hwnd_tab_spikes: Cell::new(null_mut()),
             hwnd_tab_procs: Cell::new(null_mut()),
+            hwnd_tab_debloat: Cell::new(null_mut()),
             hwnd_btn_lang_pl: Cell::new(null_mut()),
             hwnd_btn_lang_en: Cell::new(null_mut()),
             hwnd_list: Cell::new(null_mut()),
@@ -5264,6 +6148,34 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
         });
 
         let class_name = to_wide("IdleGuardianMainWindowClass");
+        // Embedded multi-size app icon (resource ID 1 compiled by build.rs); fall back to the stock icon
+        let icon_big_res = LoadImageW(
+            hinstance,
+            APP_ICON_RESOURCE_ID as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+            LR_DEFAULTCOLOR,
+        );
+        let icon_small_res = LoadImageW(
+            hinstance,
+            APP_ICON_RESOURCE_ID as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        );
+        let stock_icon = LoadIconW(null_mut(), IDI_APPLICATION_ID as *const u16);
+        let class_icon_big = if icon_big_res.is_null() {
+            stock_icon
+        } else {
+            icon_big_res
+        };
+        let class_icon_small = if icon_small_res.is_null() {
+            stock_icon
+        } else {
+            icon_small_res
+        };
         let wcx = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -5271,12 +6183,12 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: hinstance,
-            h_icon: LoadIconW(null_mut(), IDI_APPLICATION_ID as *const u16),
+            h_icon: class_icon_big,
             h_cursor: LoadCursorW(null_mut(), IDC_ARROW_ID as *const u16),
             hbr_background: bg_brush,
             lpsz_menu_name: null(),
             lpsz_class_name: class_name.as_ptr(),
-            h_icon_sm: LoadIconW(null_mut(), IDI_APPLICATION_ID as *const u16),
+            h_icon_sm: class_icon_small,
         };
 
         if RegisterClassExW(&wcx as *const WNDCLASSEXW as *const c_void) == 0 {
@@ -5303,7 +6215,7 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
         } else {
             desired_h
         };
-        let win_w = desired_w.min(max_w).max(state.scale(860).min(max_w));
+        let win_w = desired_w.min(max_w).max(state.scale(980).min(max_w));
         let win_h = desired_h.min(max_h).max(state.scale(540).min(max_h));
 
         let pos_x = if scr_w > win_w {
@@ -5317,7 +6229,7 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             24
         };
 
-        let title = to_wide(GuiState::window_title(opts.initial_lang));
+        let title = to_wide(&GuiState::window_title(opts.initial_lang));
         let state_ptr = &*state as *const GuiState as *mut c_void;
 
         let hwnd = CreateWindowExW(
@@ -5338,10 +6250,22 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
         if hwnd.is_null() {
             let err = GetLastError();
             let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+            for icon in [icon_big_res, icon_small_res] {
+                if !icon.is_null() {
+                    let _ = DestroyIcon(icon);
+                }
+            }
             return Err(format!(
                 "CreateWindowExW nie powiodło się (kod Win32: {})",
                 err
             ));
+        }
+
+        if !icon_big_res.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon_big_res as isize);
+        }
+        if !icon_small_res.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, ICON_SMALL, icon_small_res as isize);
         }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -5360,6 +6284,11 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
         ctx.shutdown.store(true, Ordering::SeqCst);
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = UnregisterClassW(class_name.as_ptr(), hinstance);
+        for icon in [icon_big_res, icon_small_res] {
+            if !icon.is_null() {
+                let _ = DestroyIcon(icon);
+            }
+        }
         drop(state);
         Ok(())
     }
@@ -5520,6 +6449,139 @@ mod tests {
             ..spike
         };
         assert_eq!(extract_spike_whitelist_key(&sys_net_spike), "");
+    }
+
+    #[test]
+    fn test_v040_branding_icons_and_debloat_rows() {
+        // Brand stays untranslated "Idle Guardian" + version in both languages
+        let title_pl = GuiState::window_title(Lang::Pl);
+        let title_en = GuiState::window_title(Lang::En);
+        let expected_prefix = format!("Idle Guardian v{}", APP_VERSION);
+        assert!(title_pl.starts_with(&expected_prefix), "{}", title_pl);
+        assert!(title_en.starts_with(&expected_prefix), "{}", title_en);
+        assert!(!title_pl.contains("Stra\u{17c}nik"));
+
+        // Embedded 18x18 premultiplied BGRA toolbar icons have the exact expected size
+        for icon in [ICON_ARM_BGRA, ICON_PAUSE_BGRA, ICON_SAVE_BGRA, ICON_WHITELIST_BGRA] {
+            assert_eq!(icon.len(), TOOLBAR_ICON_BYTES);
+            assert!(icon.chunks_exact(4).all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
+        }
+        assert_eq!(std::mem::size_of::<BITMAPINFOHEADER>(), 40);
+        assert_eq!(std::mem::size_of::<BLENDFUNCTION>(), 4);
+
+        let mut entry = DebloatServiceEntry {
+            kind: DebloatKind::Service,
+            service_name: "DiagTrack".to_string(),
+            display_name: "Connected User Experiences and Telemetry".to_string(),
+            requires_admin: true,
+            is_privacy_marketing: true,
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            registry_disabled: None,
+            purpose_pl: "Telemetria Windows".to_string(),
+            purpose_en: "Windows telemetry".to_string(),
+            disable_impact_pl: "Brak Centrum opinii".to_string(),
+            disable_impact_en: "No Feedback Hub".to_string(),
+        };
+
+        let cols_pl = tab_columns(ViewTab::Debloat, Lang::Pl);
+        assert_eq!(cols_pl.len(), 5);
+        let mins: Vec<i32> = cols_pl.iter().map(|c| c.min_px).collect();
+        let weights: Vec<i32> = cols_pl.iter().map(|c| c.weight).collect();
+        let fitted = fit_column_widths(940, &mins, &weights);
+        assert_eq!(fitted.iter().sum::<i32>(), 940);
+
+        let enabled_row = GuiState::prepare_debloat_row(&entry, Lang::Pl);
+        assert_eq!(enabled_row.cells.len(), 5);
+        assert_eq!(enabled_row.cells[0], "Us\u{142}uga");
+        assert_eq!(
+            enabled_row.cells[1],
+            "Connected User Experiences and Telemetry [Admin]"
+        );
+        assert_eq!(enabled_row.highlight, RowHighlight::DebloatEnabled);
+        assert!(enabled_row.detail_text.contains("[ID: DiagTrack]"));
+        assert!(enabled_row.detail_text.contains("Do czego s\u{142}u\u{17c}y: Telemetria Windows"));
+        assert!(enabled_row
+            .detail_text
+            .contains("Czego nie b\u{119}dzie po wy\u{142}\u{105}czeniu: Brak Centrum opinii"));
+        let info = enabled_row.debloat.clone().expect("debloat info");
+        assert_eq!(info.kind, DebloatKind::Service);
+        assert!(info.requires_admin && info.currently_enabled && info.actionable);
+        assert_eq!(
+            debloat_toggle_menu_label(Lang::Pl, info.kind, info.currently_enabled),
+            "Wy\u{142}\u{105}cz us\u{142}ug\u{119} (Disabled + Stop)"
+        );
+        assert!(debloat_confirm_prompt(
+            Lang::Pl,
+            info.kind,
+            &info.display_name,
+            &info.service_name,
+            true,
+            info.requires_admin,
+            &info.impact
+        )
+        .contains("Brak Centrum opinii"));
+
+        // Stable identity survives status changes so a pinned Debloat row never moves
+        entry.start_mode = ServiceStartMode::Disabled;
+        entry.run_state = ServiceRunState::Stopped;
+        let disabled_row = GuiState::prepare_debloat_row(&entry, Lang::En);
+        assert_eq!(disabled_row.entity_id, enabled_row.entity_id);
+        assert_eq!(disabled_row.highlight, RowHighlight::DebloatDisabled);
+        let dinfo = disabled_row.debloat.clone().expect("debloat info");
+        assert!(!dinfo.currently_enabled && dinfo.actionable);
+        assert_eq!(
+            debloat_toggle_menu_label(Lang::En, dinfo.kind, dinfo.currently_enabled),
+            "Enable service (Auto + Start)"
+        );
+
+        let frozen = GuiState::build_frozen_debloat_rows(
+            &[enabled_row.entity_id],
+            std::slice::from_ref(&enabled_row),
+            std::slice::from_ref(&entry),
+            Lang::En,
+        );
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(frozen[0].highlight, RowHighlight::DebloatDisabled);
+
+        // Registry HKCU privacy policy (no [Admin] tag)
+        let reg_entry = DebloatServiceEntry {
+            kind: DebloatKind::Registry,
+            service_name: "reg_advertising_id".to_string(),
+            display_name: "Identyfikator reklamowy (Advertising ID)".to_string(),
+            requires_admin: false,
+            is_privacy_marketing: true,
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            registry_disabled: Some(false),
+            purpose_pl: "Spersonalizowane reklamy Microsoft".to_string(),
+            purpose_en: "Personalized Microsoft ads".to_string(),
+            disable_impact_pl: "Reklamy w aplikacjach nie b\u{119}d\u{105} personalizowane.".to_string(),
+            disable_impact_en: "Ads in apps will not be personalized.".to_string(),
+        };
+        let reg_row = GuiState::prepare_debloat_row(&reg_entry, Lang::Pl);
+        assert_eq!(reg_row.cells.len(), 5);
+        assert_eq!(reg_row.cells[0], "Rejestr");
+        assert_eq!(reg_row.cells[1], "Identyfikator reklamowy (Advertising ID)");
+        assert!(!reg_row.cells[1].contains("[Admin]"));
+        assert!(reg_row.detail_text.contains("HKCU"));
+        let rinfo = reg_row.debloat.expect("registry debloat info");
+        assert_eq!(rinfo.kind, DebloatKind::Registry);
+        assert!(!rinfo.requires_admin && rinfo.currently_enabled && rinfo.actionable);
+        assert_eq!(
+            debloat_toggle_menu_label(Lang::En, rinfo.kind, true),
+            "Disable registry policy (block)"
+        );
+        assert_eq!(
+            debloat_disable_all_privacy_label(Lang::Pl),
+            "Wy\u{142}\u{105}cz ca\u{142}\u{105} telemetri\u{119} i zgody marketingowe Microsoft"
+        );
+
+        entry.start_mode = ServiceStartMode::NotInstalled;
+        entry.run_state = ServiceRunState::NotInstalled;
+        let missing_row = GuiState::prepare_debloat_row(&entry, Lang::Pl);
+        assert!(!missing_row.debloat.expect("debloat info").actionable);
+        assert_eq!(missing_row.highlight, RowHighlight::Normal);
     }
 
     #[test]

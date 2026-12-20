@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub const APP_NAME: &str = "Idle Guardian";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub const MAX_SPIKE_EVENTS: usize = 1500;
 pub const MAX_INPUT_EVENTS: usize = 1500;
 pub const HISTORY_LEN: usize = 120;
@@ -92,11 +95,202 @@ pub enum ViewTab {
     Inputs,
     Spikes,
     Processes,
+    Debloat,
 }
 
 impl Default for ViewTab {
     fn default() -> Self {
         ViewTab::Inputs
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebloatKind {
+    Service,
+    Registry,
+}
+
+impl Default for DebloatKind {
+    fn default() -> Self {
+        DebloatKind::Service
+    }
+}
+
+impl DebloatKind {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (DebloatKind::Service, Lang::Pl) => "Usługa",
+            (DebloatKind::Registry, Lang::Pl) => "Rejestr",
+            (DebloatKind::Service, Lang::En) => "Service",
+            (DebloatKind::Registry, Lang::En) => "Registry",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceStartMode {
+    Auto,
+    Manual,
+    Disabled,
+    BootOrSystem,
+    NotInstalled,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRunState {
+    Running,
+    Stopped,
+    Pending,
+    NotInstalled,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub struct DebloatServiceEntry {
+    pub service_name: String,
+    pub display_name: String,
+    pub kind: DebloatKind,
+    pub requires_admin: bool,
+    pub is_privacy_marketing: bool,
+    pub registry_disabled: Option<bool>,
+    pub start_mode: ServiceStartMode,
+    pub run_state: ServiceRunState,
+    pub purpose_pl: String,
+    pub purpose_en: String,
+    pub disable_impact_pl: String,
+    pub disable_impact_en: String,
+}
+
+impl DebloatServiceEntry {
+    pub fn is_disabled(&self) -> bool {
+        match self.kind {
+            DebloatKind::Service => {
+                self.start_mode == ServiceStartMode::Disabled
+                    && self.run_state == ServiceRunState::Stopped
+            }
+            DebloatKind::Registry => {
+                self.start_mode == ServiceStartMode::Disabled
+                    || self.registry_disabled == Some(true)
+            }
+        }
+    }
+
+    pub fn is_enabled_or_running(&self) -> bool {
+        match self.kind {
+            DebloatKind::Service => {
+                self.run_state == ServiceRunState::Running
+                    || matches!(
+                        self.start_mode,
+                        ServiceStartMode::Auto
+                            | ServiceStartMode::Manual
+                            | ServiceStartMode::BootOrSystem
+                    )
+            }
+            DebloatKind::Registry => {
+                !self.is_disabled()
+                    && self.start_mode != ServiceStartMode::Disabled
+                    && self.start_mode != ServiceStartMode::NotInstalled
+            }
+        }
+    }
+
+    pub fn status_label(&self, lang: Lang) -> String {
+        if self.kind == DebloatKind::Registry {
+            if self.start_mode == ServiceStartMode::Disabled
+                || self.registry_disabled == Some(true)
+            {
+                return match lang {
+                    Lang::Pl => "WYŁĄCZONE (Zablokowane)".to_string(),
+                    Lang::En => "DISABLED (Blocked)".to_string(),
+                };
+            }
+            return match (self.start_mode, lang) {
+                (ServiceStartMode::Manual, Lang::Pl) => "CZĘŚCIOWO WŁĄCZONE".to_string(),
+                (ServiceStartMode::Manual, Lang::En) => "PARTIALLY ENABLED".to_string(),
+                (ServiceStartMode::Auto, Lang::Pl) => "WŁĄCZONE (Domyślne)".to_string(),
+                (ServiceStartMode::Auto, Lang::En) => "ENABLED (Default)".to_string(),
+                (_, Lang::Pl) => "Nieznany".to_string(),
+                (_, Lang::En) => "Unknown".to_string(),
+            };
+        }
+
+        if self.start_mode == ServiceStartMode::NotInstalled
+            || self.run_state == ServiceRunState::NotInstalled
+        {
+            return match lang {
+                Lang::Pl => "Nie zainstalowano".to_string(),
+                Lang::En => "Not installed".to_string(),
+            };
+        }
+        if self.start_mode == ServiceStartMode::Unknown && self.run_state == ServiceRunState::Unknown
+        {
+            return match lang {
+                Lang::Pl => "Nieznany".to_string(),
+                Lang::En => "Unknown".to_string(),
+            };
+        }
+        if self.is_disabled() {
+            return match lang {
+                Lang::Pl => "WYŁĄCZONA (Disabled)".to_string(),
+                Lang::En => "DISABLED (Stopped)".to_string(),
+            };
+        }
+
+        let (run_pl, run_en) = match self.run_state {
+            ServiceRunState::Running => ("Uruchomiona", "Running"),
+            ServiceRunState::Stopped => ("Zatrzymana", "Stopped"),
+            ServiceRunState::Pending => ("W toku", "Pending"),
+            ServiceRunState::NotInstalled => ("Nie zainstalowano", "Not installed"),
+            ServiceRunState::Unknown => ("Nieznany", "Unknown"),
+        };
+
+        if self.start_mode == ServiceStartMode::Disabled {
+            return match lang {
+                Lang::Pl => format!("WYŁĄCZONA ({} / Disabled)", run_pl),
+                Lang::En => format!("DISABLED ({} / Disabled)", run_en),
+            };
+        }
+
+        let (mode_pl, mode_en) = match self.start_mode {
+            ServiceStartMode::Auto => ("Auto", "Auto"),
+            ServiceStartMode::Manual => ("Ręczny", "Manual"),
+            ServiceStartMode::BootOrSystem => ("System", "Boot/System"),
+            ServiceStartMode::Disabled => ("Disabled", "Disabled"),
+            ServiceStartMode::NotInstalled => ("Nie zainstalowano", "Not installed"),
+            ServiceStartMode::Unknown => ("Nieznany", "Unknown"),
+        };
+
+        match lang {
+            Lang::Pl => format!("WŁĄCZONA ({} / {})", run_pl, mode_pl),
+            Lang::En => format!("ENABLED ({} / {})", run_en, mode_en),
+        }
+    }
+
+    pub fn purpose_for(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::Pl => &self.purpose_pl,
+            Lang::En => {
+                if self.purpose_en.is_empty() {
+                    &self.purpose_pl
+                } else {
+                    &self.purpose_en
+                }
+            }
+        }
+    }
+
+    pub fn impact_for(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::Pl => &self.disable_impact_pl,
+            Lang::En => {
+                if self.disable_impact_en.is_empty() {
+                    &self.disable_impact_pl
+                } else {
+                    &self.disable_impact_en
+                }
+            }
+        }
     }
 }
 
@@ -622,6 +816,7 @@ pub struct AppState {
     pub inputs: VecDeque<MouseInputEvent>,
     pub top_processes: Vec<ProcessSnap>,
     pub recent_cpu_active: Vec<RecentCpuActive>,
+    pub debloat_services: Vec<DebloatServiceEntry>,
     pub config: MonitorConfig,
     pub whitelist: BTreeSet<String>,
     pub touch_clicks_count: u64,
@@ -801,7 +996,7 @@ impl SharedContext {
             st.whitelist.iter().cloned().collect()
         };
         let mut out = String::from(
-            "# Idle Strażnik / Idle Guardian — process whitelist (one process name per line)\n",
+            "# Idle Guardian — process whitelist (one process name per line)\n",
         );
         for item in &entries {
             out.push_str(item);
@@ -900,7 +1095,12 @@ impl SharedContext {
         match lang {
             Lang::Pl => {
                 let _ = writeln!(out, "======================================================================");
-                let _ = writeln!(out, "  RAPORT DIAGNOSTYCZNY — IDLE STRAŻNIK (idle-guardian.exe)");
+                let _ = writeln!(
+                    out,
+                    "  RAPORT DIAGNOSTYCZNY — {} v{} (idle-guardian.exe)",
+                    APP_NAME.to_ascii_uppercase(),
+                    APP_VERSION
+                );
                 let _ = writeln!(out, "======================================================================");
                 let _ = writeln!(out, "Data wygenerowania : {}", local_datetime_full());
                 let _ = writeln!(
@@ -1117,7 +1317,12 @@ impl SharedContext {
             }
             Lang::En => {
                 let _ = writeln!(out, "======================================================================");
-                let _ = writeln!(out, "  DIAGNOSTIC REPORT — IDLE GUARDIAN (idle-guardian.exe)");
+                let _ = writeln!(
+                    out,
+                    "  DIAGNOSTIC REPORT — {} v{} (idle-guardian.exe)",
+                    APP_NAME.to_ascii_uppercase(),
+                    APP_VERSION
+                );
                 let _ = writeln!(out, "======================================================================");
                 let _ = writeln!(out, "Generated at       : {}", local_datetime_full());
                 let _ = writeln!(
@@ -1686,5 +1891,93 @@ mod tests {
         ctx2.clear_whitelist(false);
         assert!(!ctx2.state.lock().unwrap().is_whitelisted("svchost.exe"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_debloat_service_entry_helpers_and_brand() {
+        assert_eq!(APP_NAME, "Idle Guardian");
+        assert!(!APP_VERSION.is_empty());
+        assert_eq!(DebloatKind::Service.label(Lang::Pl), "Usługa");
+        assert_eq!(DebloatKind::Registry.label(Lang::Pl), "Rejestr");
+        assert_eq!(DebloatKind::Service.label(Lang::En), "Service");
+        assert_eq!(DebloatKind::Registry.label(Lang::En), "Registry");
+
+        let mut entry = DebloatServiceEntry {
+            service_name: "DiagTrack".to_string(),
+            display_name: "Connected User Experiences and Telemetry".to_string(),
+            kind: DebloatKind::Service,
+            requires_admin: true,
+            is_privacy_marketing: true,
+            registry_disabled: None,
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Telemetria Windows".to_string(),
+            purpose_en: "Windows telemetry".to_string(),
+            disable_impact_pl: "Brak telemetrii".to_string(),
+            disable_impact_en: "No telemetry".to_string(),
+        };
+
+        assert!(!entry.is_disabled());
+        assert!(entry.is_enabled_or_running());
+        assert_eq!(entry.status_label(Lang::Pl), "WŁĄCZONA (Uruchomiona / Auto)");
+        assert_eq!(entry.status_label(Lang::En), "ENABLED (Running / Auto)");
+        assert_eq!(entry.purpose_for(Lang::Pl), "Telemetria Windows");
+        assert_eq!(entry.purpose_for(Lang::En), "Windows telemetry");
+        assert_eq!(entry.impact_for(Lang::Pl), "Brak telemetrii");
+        assert_eq!(entry.impact_for(Lang::En), "No telemetry");
+
+        entry.start_mode = ServiceStartMode::Manual;
+        entry.run_state = ServiceRunState::Stopped;
+        assert!(!entry.is_disabled());
+        assert!(entry.is_enabled_or_running());
+        assert_eq!(entry.status_label(Lang::Pl), "WŁĄCZONA (Zatrzymana / Ręczny)");
+        assert_eq!(entry.status_label(Lang::En), "ENABLED (Stopped / Manual)");
+
+        entry.start_mode = ServiceStartMode::Disabled;
+        entry.run_state = ServiceRunState::Stopped;
+        assert!(entry.is_disabled());
+        assert!(!entry.is_enabled_or_running());
+        assert_eq!(entry.status_label(Lang::Pl), "WYŁĄCZONA (Disabled)");
+        assert_eq!(entry.status_label(Lang::En), "DISABLED (Stopped)");
+
+        entry.start_mode = ServiceStartMode::NotInstalled;
+        entry.run_state = ServiceRunState::NotInstalled;
+        assert_eq!(entry.status_label(Lang::Pl), "Nie zainstalowano");
+        assert_eq!(entry.status_label(Lang::En), "Not installed");
+
+        // Registry toggle states
+        let mut reg = DebloatServiceEntry {
+            service_name: "reg_advertising_marketing".to_string(),
+            display_name: "Advertising ID & Tailored Experiences".to_string(),
+            kind: DebloatKind::Registry,
+            requires_admin: false,
+            is_privacy_marketing: true,
+            registry_disabled: Some(false),
+            start_mode: ServiceStartMode::Auto,
+            run_state: ServiceRunState::Running,
+            purpose_pl: "Zgody marketingowe".to_string(),
+            purpose_en: "Marketing consents".to_string(),
+            disable_impact_pl: "Brak reklam spersonalizowanych".to_string(),
+            disable_impact_en: "No personalized ads".to_string(),
+        };
+        assert!(!reg.is_disabled());
+        assert!(reg.is_enabled_or_running());
+        assert_eq!(reg.status_label(Lang::Pl), "WŁĄCZONE (Domyślne)");
+        assert_eq!(reg.status_label(Lang::En), "ENABLED (Default)");
+
+        reg.start_mode = ServiceStartMode::Manual;
+        reg.registry_disabled = None;
+        assert!(!reg.is_disabled());
+        assert!(reg.is_enabled_or_running());
+        assert_eq!(reg.status_label(Lang::Pl), "CZĘŚCIOWO WŁĄCZONE");
+        assert_eq!(reg.status_label(Lang::En), "PARTIALLY ENABLED");
+
+        reg.start_mode = ServiceStartMode::Disabled;
+        reg.run_state = ServiceRunState::Stopped;
+        reg.registry_disabled = Some(true);
+        assert!(reg.is_disabled());
+        assert!(!reg.is_enabled_or_running());
+        assert_eq!(reg.status_label(Lang::Pl), "WYŁĄCZONE (Zablokowane)");
+        assert_eq!(reg.status_label(Lang::En), "DISABLED (Blocked)");
     }
 }
