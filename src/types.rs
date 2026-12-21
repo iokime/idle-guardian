@@ -1,5 +1,6 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,8 @@ pub enum ViewTab {
     Inputs,
     Spikes,
     Processes,
+    Network,
+    Audit,
     Debloat,
 }
 
@@ -102,6 +105,325 @@ impl Default for ViewTab {
     fn default() -> Self {
         ViewTab::Inputs
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NetDirection {
+    Outbound,
+    Inbound,
+    Listening,
+}
+
+impl NetDirection {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (NetDirection::Outbound, Lang::Pl) => "WYCHODZĄCE",
+            (NetDirection::Outbound, Lang::En) => "OUTBOUND",
+            (NetDirection::Inbound, Lang::Pl) => "PRZYCHODZĄCE",
+            (NetDirection::Inbound, Lang::En) => "INBOUND",
+            (NetDirection::Listening, Lang::Pl) => "NASŁUCH",
+            (NetDirection::Listening, Lang::En) => "LISTENING",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NetZone {
+    External,
+    Lan,
+    Localhost,
+    AnyInterface,
+}
+
+impl NetZone {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (NetZone::External, Lang::Pl) => "Zewn. IP",
+            (NetZone::External, Lang::En) => "External",
+            (NetZone::Lan, _) => "LAN",
+            (NetZone::Localhost, _) => "Localhost",
+            (NetZone::AnyInterface, Lang::Pl) => "Wszystkie (0.0.0.0)",
+            (NetZone::AnyInterface, Lang::En) => "All (0.0.0.0)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NetAlertLevel {
+    None,
+    Info,
+    Warning,
+    High,
+}
+
+impl Default for NetAlertLevel {
+    fn default() -> Self {
+        NetAlertLevel::None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NetConnEntry {
+    pub id: u64,
+    pub protocol: String,
+    pub direction: NetDirection,
+    pub zone: NetZone,
+    pub alert: NetAlertLevel,
+    pub alert_reason_pl: String,
+    pub alert_reason_en: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub exe_path: String,
+    pub local_addr: String,
+    pub remote_addr: String,
+    pub state_str: String,
+    pub first_seen_ms: u64,
+    pub idle_secs_when_opened: u64,
+    pub is_unsigned: bool,
+}
+
+impl NetConnEntry {
+    pub fn alert_reason_for(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::Pl => &self.alert_reason_pl,
+            Lang::En => {
+                if self.alert_reason_en.is_empty() {
+                    &self.alert_reason_pl
+                } else {
+                    &self.alert_reason_en
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AuditKind {
+    UnsignedProcess,
+    ThirdPartyService,
+    StartupEntry,
+}
+
+impl AuditKind {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (AuditKind::UnsignedProcess, Lang::Pl) => "Niepodpisany",
+            (AuditKind::UnsignedProcess, Lang::En) => "Unsigned",
+            (AuditKind::ThirdPartyService, Lang::Pl) => "Usługa 3rd",
+            (AuditKind::ThirdPartyService, Lang::En) => "3rd-Party Svc",
+            (AuditKind::StartupEntry, Lang::Pl) => "Autostart",
+            (AuditKind::StartupEntry, Lang::En) => "Startup",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignatureStatus {
+    Valid,
+    NotSigned,
+    Untrusted,
+    Unknown,
+}
+
+impl Default for SignatureStatus {
+    fn default() -> Self {
+        SignatureStatus::Unknown
+    }
+}
+
+impl SignatureStatus {
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (SignatureStatus::Valid, Lang::Pl) => "Podpisany",
+            (SignatureStatus::Valid, Lang::En) => "Valid",
+            (SignatureStatus::NotSigned, Lang::Pl) => "Niepodpisany",
+            (SignatureStatus::NotSigned, Lang::En) => "NotSigned",
+            (SignatureStatus::Untrusted, Lang::Pl) => "Niezaufany",
+            (SignatureStatus::Untrusted, Lang::En) => "Untrusted",
+            (SignatureStatus::Unknown, Lang::Pl) => "Nieznany",
+            (SignatureStatus::Unknown, Lang::En) => "Unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditEntry {
+    pub kind: AuditKind,
+    pub name: String,
+    pub detail: String,
+    pub exe_path: String,
+    pub command_line: String,
+    pub signature: SignatureStatus,
+    pub signer: String,
+}
+
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256State {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress_block(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+
+        if self.buf_len > 0 {
+            let needed = 64 - self.buf_len;
+            if data.len() < needed {
+                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
+                self.buf_len += data.len();
+                return;
+            }
+            self.buf[self.buf_len..64].copy_from_slice(&data[..needed]);
+            Self::compress_block(&mut self.h, &self.buf);
+            self.buf_len = 0;
+            data = &data[needed..];
+        }
+
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress_block(&mut self.h, &block);
+            data = &data[64..];
+        }
+
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let total_bits = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            Self::compress_block(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        Self::compress_block(&mut self.h, &self.buf);
+
+        let mut out = String::with_capacity(64);
+        for word in &self.h {
+            let _ = write!(out, "{:08x}", word);
+        }
+        out
+    }
+}
+
+pub fn sha256_bytes_hex(data: &[u8]) -> String {
+    let mut st = Sha256State::new();
+    st.update(data);
+    st.finalize_hex()
+}
+
+pub fn sha256_file_hex(path: &str) -> Result<String, String> {
+    let clean = path.trim().trim_matches('"').trim();
+    if clean.is_empty() {
+        return Err("empty file path".to_string());
+    }
+    let mut file =
+        std::fs::File::open(clean).map_err(|e| format!("failed to open {}: {}", clean, e))?;
+    let mut hasher = Sha256State::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("failed reading {}: {}", clean, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,6 +816,8 @@ pub struct RecentCpuActive {
     pub exe_path: String,
     pub last_active_tick_ms: u64,
     pub cpu_pct_instant: f32,
+    pub is_unsigned: bool,
+    pub is_non_system: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -816,6 +1140,11 @@ pub struct AppState {
     pub inputs: VecDeque<MouseInputEvent>,
     pub top_processes: Vec<ProcessSnap>,
     pub recent_cpu_active: Vec<RecentCpuActive>,
+    pub net_connections: Vec<NetConnEntry>,
+    pub net_alerts_count: usize,
+    pub audit_entries: Vec<AuditEntry>,
+    pub recent_net_activity: VecDeque<(u64, String, String)>,
+    pub signature_cache: HashMap<String, (SignatureStatus, String)>,
     pub debloat_services: Vec<DebloatServiceEntry>,
     pub config: MonitorConfig,
     pub whitelist: BTreeSet<String>,
@@ -849,6 +1178,20 @@ impl AppState {
         self.recent_cpu_active.retain(|r| {
             normalize_process_key(&r.name) != key && normalize_process_key(&r.exe_path) != key
         });
+        for conn in &mut self.net_connections {
+            if normalize_process_key(&conn.process_name) == key
+                || normalize_process_key(&conn.exe_path) == key
+            {
+                conn.alert = NetAlertLevel::None;
+                conn.alert_reason_pl.clear();
+                conn.alert_reason_en.clear();
+            }
+        }
+        self.net_alerts_count = self
+            .net_connections
+            .iter()
+            .filter(|c| c.alert >= NetAlertLevel::Warning)
+            .count();
         Some(key)
     }
 
@@ -956,6 +1299,7 @@ impl SharedContext {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.spikes.clear();
         st.inputs.clear();
+        st.recent_net_activity.clear();
         st.touch_clicks_count = 0;
         st.injected_clicks_count = 0;
         st.hardware_mouse_clicks_count = 0;
@@ -1979,5 +2323,49 @@ mod tests {
         assert!(!reg.is_enabled_or_running());
         assert_eq!(reg.status_label(Lang::Pl), "WYŁĄCZONE (Zablokowane)");
         assert_eq!(reg.status_label(Lang::En), "DISABLED (Blocked)");
+    }
+
+    #[test]
+    fn test_sha256_vectors_and_v060_network_audit_types() {
+        // NIST FIPS 180-4 test vectors
+        assert_eq!(
+            sha256_bytes_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_bytes_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // Multi-chunk (>64 KB) file SHA-256 test (1,000,000 'a' bytes = NIST 1MB vector)
+        let tmp = std::env::temp_dir().join(format!(
+            "idle_guardian_sha256_1mb_{}.bin",
+            std::process::id()
+        ));
+        let million_a = vec![b'a'; 1_000_000];
+        std::fs::write(&tmp, &million_a).expect("write 1MB test file");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let file_hash = sha256_file_hex(&format!("\"{}\"", tmp_str)).expect("sha256_file_hex");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(
+            file_hash,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+
+        assert_eq!(NetDirection::Inbound.label(Lang::Pl), "PRZYCHODZĄCE");
+        assert_eq!(NetDirection::Inbound.label(Lang::En), "INBOUND");
+        assert_eq!(NetZone::External.label(Lang::Pl), "Zewn. IP");
+        assert_eq!(NetZone::AnyInterface.label(Lang::En), "All (0.0.0.0)");
+        assert!(NetAlertLevel::High > NetAlertLevel::Warning);
+        assert!(NetAlertLevel::Warning > NetAlertLevel::Info);
+
+        assert_eq!(AuditKind::UnsignedProcess.label(Lang::Pl), "Niepodpisany");
+        assert_eq!(AuditKind::ThirdPartyService.label(Lang::En), "3rd-Party Svc");
+        assert_eq!(SignatureStatus::NotSigned.label(Lang::En), "NotSigned");
+        assert_eq!(SignatureStatus::Valid.label(Lang::Pl), "Podpisany");
     }
 }

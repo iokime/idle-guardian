@@ -7,11 +7,11 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, localize_sentinel, normalize_process_key, DebloatKind,
-    DebloatServiceEntry, GuiOptions, InputEventKind, InputOrigin, Lang, MouseInputEvent,
-    ProcessSnap, ServiceRunState, ServiceStartMode, SharedContext, SpikeEvent, SpikeKind,
-    ViewTab, APP_NAME, APP_VERSION,
-    HISTORY_LEN,
+    format_bytes_per_sec, get_tick_ms, localize_sentinel, normalize_process_key, sha256_file_hex,
+    AuditEntry, AuditKind, DebloatKind, DebloatServiceEntry, GuiOptions, InputEventKind,
+    InputOrigin, Lang, MouseInputEvent, NetAlertLevel, NetConnEntry, NetDirection, NetZone,
+    ProcessSnap, ServiceRunState, ServiceStartMode, SharedContext, SignatureStatus, SpikeEvent,
+    SpikeKind, ViewTab, APP_NAME, APP_VERSION, HISTORY_LEN,
 };
 
 // Generated 18x18 premultiplied BGRA toolbar icons (top-down rows, 1296 bytes each)
@@ -241,6 +241,10 @@ const CMD_UNPIN_ROW: usize = 1300;
 const CMD_DEBLOAT_TOGGLE: usize = 1400;
 const CMD_DEBLOAT_REFRESH: usize = 1401;
 const CMD_DEBLOAT_DISABLE_ALL_PRIVACY: usize = 1402;
+const CMD_OPEN_EXPLORER: usize = 1500;
+const CMD_COPY_SHA256: usize = 1501;
+const CMD_AUDIT_REFRESH: usize = 1502;
+const SW_SHOWNORMAL: i32 = 1;
 
 // Icons, DIB sections & AlphaBlend
 const WM_SETICON: u32 = 0x0080;
@@ -318,10 +322,13 @@ const IDC_CHK_IDLE: usize = 104;
 const IDC_CHK_MOVES: usize = 105;
 const IDC_BTN_WHITELIST: usize = 107;
 const IDC_BTN_UNPIN: usize = 108;
+const IDC_BTN_FILTER: usize = 109;
 const IDC_TAB_INPUTS: usize = 111;
 const IDC_TAB_SPIKES: usize = 112;
 const IDC_TAB_PROCS: usize = 113;
 const IDC_TAB_DEBLOAT: usize = 114;
+const IDC_TAB_NETWORK: usize = 115;
+const IDC_TAB_AUDIT: usize = 116;
 const IDC_BTN_LANG_PL: usize = 121;
 const IDC_BTN_LANG_EN: usize = 122;
 const IDC_LISTVIEW: usize = 201;
@@ -849,6 +856,18 @@ extern "system" {
     fn CommDlgExtendedError() -> u32;
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
 fn to_wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
@@ -998,6 +1017,11 @@ enum RowHighlight {
     ProcessWhitelisted,
     DebloatEnabled,
     DebloatDisabled,
+    NetHigh,
+    NetWarning,
+    NetInfo,
+    AuditUnsigned,
+    AuditValid,
 }
 
 impl RowHighlight {
@@ -1021,6 +1045,11 @@ impl RowHighlight {
             RowHighlight::ProcessWhitelisted => (CLR_ROW_WHITELIST_FG, CLR_ROW_WHITELIST_BG),
             RowHighlight::DebloatEnabled => (CLR_ROW_BOTTOM_FG, CLR_ROW_BOTTOM_BG),
             RowHighlight::DebloatDisabled => (CLR_ROW_SPIKE_DISK_FG, CLR_ROW_SPIKE_DISK_BG),
+            RowHighlight::NetHigh => (CLR_ROW_TOUCH_FG, CLR_ROW_TOUCH_BG),
+            RowHighlight::NetWarning => (CLR_ROW_BOTTOM_FG, CLR_ROW_BOTTOM_BG),
+            RowHighlight::NetInfo => (CLR_ROW_SPIKE_NET_FG, CLR_ROW_SPIKE_NET_BG),
+            RowHighlight::AuditUnsigned => (CLR_ROW_TOUCH_FG, CLR_ROW_TOUCH_BG),
+            RowHighlight::AuditValid => (CLR_ROW_SPIKE_DISK_FG, CLR_ROW_SPIKE_DISK_BG),
         }
     }
 
@@ -1037,8 +1066,204 @@ impl RowHighlight {
             RowHighlight::ProcessWhitelisted => CLR_ROW_WHITELIST_FG,
             RowHighlight::DebloatEnabled => CLR_ACCENT_ORANGE,
             RowHighlight::DebloatDisabled => CLR_ACCENT_GREEN,
+            RowHighlight::NetHigh => CLR_ACCENT_RED_TEXT,
+            RowHighlight::NetWarning => CLR_ACCENT_ORANGE,
+            RowHighlight::NetInfo => CLR_ACCENT_AMBER_TEXT,
+            RowHighlight::AuditUnsigned => CLR_ACCENT_RED_TEXT,
+            RowHighlight::AuditValid => CLR_ACCENT_GREEN,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputsFilter {
+    All,
+    SendInputOnly,
+    TouchOnly,
+    BottomEdge,
+}
+
+impl InputsFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::SendInputOnly,
+            Self::SendInputOnly => Self::TouchOnly,
+            Self::TouchOnly => Self::BottomEdge,
+            Self::BottomEdge => Self::All,
+        }
+    }
+
+    fn matches(self, ev: &MouseInputEvent) -> bool {
+        match self {
+            Self::All => true,
+            Self::SendInputOnly => matches!(ev.origin, InputOrigin::SoftwareInjected { .. }),
+            Self::TouchOnly => {
+                matches!(ev.origin, InputOrigin::TouchScreen { .. } | InputOrigin::Pen { .. })
+            }
+            Self::BottomEdge => ev.is_bottom_zone,
+        }
+    }
+
+    fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::All, Lang::Pl) => "Filtr: Wszystkie",
+            (Self::All, Lang::En) => "Filter: All",
+            (Self::SendInputOnly, Lang::Pl) => "Filtr: Tylko SendInput",
+            (Self::SendInputOnly, Lang::En) => "Filter: SendInput only",
+            (Self::TouchOnly, Lang::Pl) => "Filtr: Tylko Dotyk",
+            (Self::TouchOnly, Lang::En) => "Filter: Touch only",
+            (Self::BottomEdge, Lang::Pl) => "Filtr: Tylko Dół ekranu",
+            (Self::BottomEdge, Lang::En) => "Filter: Bottom edge",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetworkFilter {
+    All,
+    AlertsOnly,
+    InboundOnly,
+    OutboundOnly,
+    ListeningOnly,
+    ExternalOnly,
+}
+
+impl NetworkFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::AlertsOnly,
+            Self::AlertsOnly => Self::InboundOnly,
+            Self::InboundOnly => Self::OutboundOnly,
+            Self::OutboundOnly => Self::ListeningOnly,
+            Self::ListeningOnly => Self::ExternalOnly,
+            Self::ExternalOnly => Self::All,
+        }
+    }
+
+    fn matches(self, c: &NetConnEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::AlertsOnly => c.alert >= NetAlertLevel::Info,
+            Self::InboundOnly => c.direction == NetDirection::Inbound,
+            Self::OutboundOnly => c.direction == NetDirection::Outbound,
+            Self::ListeningOnly => c.direction == NetDirection::Listening,
+            Self::ExternalOnly => c.zone == NetZone::External,
+        }
+    }
+
+    fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::All, Lang::Pl) => "Filtr: Wszystkie",
+            (Self::All, Lang::En) => "Filter: All",
+            (Self::AlertsOnly, Lang::Pl) => "Filtr: Tylko alerty",
+            (Self::AlertsOnly, Lang::En) => "Filter: Alerts only",
+            (Self::InboundOnly, Lang::Pl) => "Filtr: Przychodzące",
+            (Self::InboundOnly, Lang::En) => "Filter: Inbound only",
+            (Self::OutboundOnly, Lang::Pl) => "Filtr: Wychodzące",
+            (Self::OutboundOnly, Lang::En) => "Filter: Outbound only",
+            (Self::ListeningOnly, Lang::Pl) => "Filtr: Nasłuchujące",
+            (Self::ListeningOnly, Lang::En) => "Filter: Listening only",
+            (Self::ExternalOnly, Lang::Pl) => "Filtr: Tylko zewn. IP",
+            (Self::ExternalOnly, Lang::En) => "Filter: External IP only",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuditFilter {
+    All,
+    UnsignedOnly,
+    ThirdPartyServices,
+    StartupOnly,
+}
+
+impl AuditFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::UnsignedOnly,
+            Self::UnsignedOnly => Self::ThirdPartyServices,
+            Self::ThirdPartyServices => Self::StartupOnly,
+            Self::StartupOnly => Self::All,
+        }
+    }
+
+    fn matches(self, e: &AuditEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::UnsignedOnly => e.kind == AuditKind::UnsignedProcess,
+            Self::ThirdPartyServices => e.kind == AuditKind::ThirdPartyService,
+            Self::StartupOnly => e.kind == AuditKind::StartupEntry,
+        }
+    }
+
+    fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Self::All, Lang::Pl) => "Filtr: Wszystkie",
+            (Self::All, Lang::En) => "Filter: All",
+            (Self::UnsignedOnly, Lang::Pl) => "Filtr: Niepodpisane",
+            (Self::UnsignedOnly, Lang::En) => "Filter: Unsigned only",
+            (Self::ThirdPartyServices, Lang::Pl) => "Filtr: Usługi 3rd-party",
+            (Self::ThirdPartyServices, Lang::En) => "Filter: 3rd-party services",
+            (Self::StartupOnly, Lang::Pl) => "Filtr: Autostart",
+            (Self::StartupOnly, Lang::En) => "Filter: Startup entries",
+        }
+    }
+}
+
+fn net_conn_fingerprint(conns: &[NetConnEntry]) -> u64 {
+    let mut h: u64 = 0x517cc1b727220a95;
+    for c in conns {
+        h ^= c.id;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= ((c.alert as u64) << 16)
+            | ((c.direction as u64) << 8)
+            | (c.zone as u64)
+            | ((c.is_unsigned as u64) << 24);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (conns.len() as u64)
+}
+
+fn stable_audit_id(entry: &AuditEntry) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (entry.kind as u64);
+    for s in [&entry.name, &entry.detail, &entry.exe_path] {
+        for b in s.to_ascii_lowercase().as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+    }
+    h
+}
+
+fn audit_fingerprint(entries: &[AuditEntry]) -> u64 {
+    let mut h: u64 = 0x9e3779b97f4a7c15;
+    for e in entries {
+        h ^= stable_audit_id(e);
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= e.signature as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (entries.len() as u64)
+}
+
+unsafe fn open_file_in_explorer(hwnd: HWND, exe_path: &str) -> bool {
+    let trimmed = exe_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let op = to_wide("open");
+    let file = to_wide("explorer.exe");
+    let params = to_wide(&format!("/select,\"{}\"", trimmed));
+    let res = ShellExecuteW(
+        hwnd,
+        op.as_ptr(),
+        file.as_ptr(),
+        params.as_ptr(),
+        null(),
+        SW_SHOWNORMAL,
+    );
+    res > 32
 }
 
 fn debloat_entry_highlight(entry: &DebloatServiceEntry) -> RowHighlight {
@@ -1365,6 +1590,36 @@ fn tab_columns(tab: ViewTab, lang: Lang) -> &'static [ColumnSpec] {
             ColumnSpec { title: "Remote IP:Port", min_px: 130, weight: 4, fmt: LVCFMT_LEFT },
             ColumnSpec { title: "Executable path", min_px: 140, weight: 6, fmt: LVCFMT_LEFT },
         ],
+        (ViewTab::Network, Lang::Pl) => &[
+            ColumnSpec { title: "Kierunek / Alert", min_px: 138, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Proces (PID)", min_px: 158, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Proto", min_px: 56, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Lokalny adres", min_px: 152, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Zdalny adres", min_px: 174, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Strefa / Szczegóły", min_px: 240, weight: 6, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Network, Lang::En) => &[
+            ColumnSpec { title: "Direction / Alert", min_px: 138, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Process (PID)", min_px: 158, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Proto", min_px: 56, weight: 1, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Local Address", min_px: 152, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Remote Address", min_px: 174, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Zone / Alert Detail", min_px: 240, weight: 6, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Audit, Lang::Pl) => &[
+            ColumnSpec { title: "Kategoria", min_px: 112, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Nazwa", min_px: 176, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Podpis", min_px: 110, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Lokalizacja / PID", min_px: 190, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Ścieżka / Polecenie", min_px: 330, weight: 7, fmt: LVCFMT_LEFT },
+        ],
+        (ViewTab::Audit, Lang::En) => &[
+            ColumnSpec { title: "Category", min_px: 112, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Name", min_px: 176, weight: 3, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Signature", min_px: 110, weight: 2, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Location / PID", min_px: 190, weight: 4, fmt: LVCFMT_LEFT },
+            ColumnSpec { title: "Path / Command", min_px: 330, weight: 7, fmt: LVCFMT_LEFT },
+        ],
         (ViewTab::Debloat, Lang::Pl) => &[
             ColumnSpec { title: "Typ", min_px: 72, weight: 1, fmt: LVCFMT_LEFT },
             ColumnSpec { title: "Pozycja", min_px: 230, weight: 4, fmt: LVCFMT_LEFT },
@@ -1425,6 +1680,7 @@ enum ViewSignature {
         oldest_id: u64,
         only_idle: bool,
         log_moves: bool,
+        inputs_filter: InputsFilter,
         wl_fp: u64,
     },
     Spikes {
@@ -1437,6 +1693,15 @@ enum ViewSignature {
     Processes {
         sec_bucket: u64,
         wl_fp: u64,
+    },
+    Network {
+        fp: u64,
+        filter: NetworkFilter,
+        wl_fp: u64,
+    },
+    Audit {
+        fp: u64,
+        filter: AuditFilter,
     },
     Debloat {
         fp: u64,
@@ -1468,6 +1733,9 @@ struct HeaderSnapshot {
     inputs_count: usize,
     spikes_count: usize,
     procs_count: usize,
+    net_count: usize,
+    net_alerts_count: usize,
+    audit_count: usize,
     whitelist_count: usize,
     debloat_count: usize,
 }
@@ -1854,12 +2122,15 @@ struct GuiState {
     hwnd_btn_pause: Cell<HWND>,
     hwnd_btn_save: Cell<HWND>,
     hwnd_btn_whitelist: Cell<HWND>,
+    hwnd_btn_filter: Cell<HWND>,
     hwnd_btn_unpin: Cell<HWND>,
     hwnd_chk_idle: Cell<HWND>,
     hwnd_chk_moves: Cell<HWND>,
     hwnd_tab_inputs: Cell<HWND>,
     hwnd_tab_spikes: Cell<HWND>,
     hwnd_tab_procs: Cell<HWND>,
+    hwnd_tab_network: Cell<HWND>,
+    hwnd_tab_audit: Cell<HWND>,
     hwnd_tab_debloat: Cell<HWND>,
     hwnd_btn_lang_pl: Cell<HWND>,
     hwnd_btn_lang_en: Cell<HWND>,
@@ -1868,6 +2139,10 @@ struct GuiState {
     orig_list_wndproc: Cell<isize>,
     hwnd_inspector: Cell<HWND>,
     active_tab: Cell<ViewTab>,
+    inputs_filter: Cell<InputsFilter>,
+    network_filter: Cell<NetworkFilter>,
+    audit_filter: Cell<AuditFilter>,
+    audit_loaded: Cell<bool>,
     lang: Cell<Lang>,
     initial_select_row: Cell<Option<usize>>,
     suppress_itemchanged: Cell<bool>,
@@ -1923,6 +2198,10 @@ impl GuiState {
 
     fn default_inspector_prompt(lang: Lang, tab: ViewTab) -> &'static str {
         match (tab, lang) {
+            (ViewTab::Network, Lang::Pl) => "Sieć: kliknij połączenie, aby zobaczyć pełną ścieżkę .exe, kierunek (PRZYCHODZĄCE / WYCHODZĄCE / NASŁUCH), strefę i powód alertu. PPM → Eksplorator, SHA-256, biała lista lub kopiuj.",
+            (ViewTab::Network, Lang::En) => "Network: click a connection to inspect its full .exe path, direction (INBOUND / OUTBOUND / LISTENING), zone, and alert reason. Right-click → Explorer, SHA-256, whitelist, or copy.",
+            (ViewTab::Audit, Lang::Pl) => "Audyt: niepodpisane procesy, usługi 3rd-party i wpisy Autostartu (weryfikacja WinVerifyTrust). PPM → Eksplorator, SHA-256 pliku .exe, Odśwież audyt lub kopiuj.",
+            (ViewTab::Audit, Lang::En) => "Audit: unsigned processes, 3rd-party services, and Startup entries (WinVerifyTrust verification). Right-click → Explorer, .exe SHA-256, Refresh audit, or copy.",
             (ViewTab::Debloat, Lang::Pl) => "Debloat: kliknij usługę lub wpis rejestru, aby zobaczyć pełny opis (do czego służy i czego nie będzie po wyłączeniu). PPM lub dwuklik → wyłącz / włącz pozycję lub wyłącz całą telemetrię i zgody marketingowe Microsoft (wpisy [Admin] wymagają uruchomienia jako Administrator).",
             (ViewTab::Debloat, Lang::En) => "Debloat: click a service or registry policy to see its full description (purpose and what stops working when disabled). Right-click or double-click → disable / enable item or disable all Microsoft telemetry & marketing consents ([Admin] entries require Run as administrator).",
             (_, Lang::Pl) => "Inspektor szczegółów: kliknij dowolny wiersz w tabeli powyżej, aby wyświetlić i skopiować pełną ścieżkę .exe, identyfikator urządzenia HID, podejrzany proces lub adres IP:Port.",
@@ -1973,12 +2252,16 @@ impl GuiState {
         self.hwnd_btn_save.set(mk_owner_btn(IDC_BTN_SAVE, true));
         self.hwnd_btn_whitelist
             .set(mk_owner_btn(IDC_BTN_WHITELIST, true));
+        self.hwnd_btn_filter.set(mk_owner_btn(IDC_BTN_FILTER, true));
         self.hwnd_btn_unpin.set(mk_owner_btn(IDC_BTN_UNPIN, false));
         self.hwnd_chk_idle.set(mk_owner_btn(IDC_CHK_IDLE, true));
         self.hwnd_chk_moves.set(mk_owner_btn(IDC_CHK_MOVES, true));
         self.hwnd_tab_inputs.set(mk_owner_btn(IDC_TAB_INPUTS, true));
         self.hwnd_tab_spikes.set(mk_owner_btn(IDC_TAB_SPIKES, true));
         self.hwnd_tab_procs.set(mk_owner_btn(IDC_TAB_PROCS, true));
+        self.hwnd_tab_network
+            .set(mk_owner_btn(IDC_TAB_NETWORK, true));
+        self.hwnd_tab_audit.set(mk_owner_btn(IDC_TAB_AUDIT, true));
         self.hwnd_tab_debloat
             .set(mk_owner_btn(IDC_TAB_DEBLOAT, true));
         self.hwnd_btn_lang_pl
@@ -2060,6 +2343,11 @@ impl GuiState {
         );
         self.hwnd_inspector.set(hwnd_ed);
 
+        if self.active_tab.get() == ViewTab::Audit && !self.preview_mode && !self.audit_loaded.get()
+        {
+            crate::audit::refresh_audit_entries(&self.ctx);
+            self.audit_loaded.set(true);
+        }
         self.rebuild_listview_columns();
         self.layout_children();
         self.refresh_ui(true);
@@ -2082,49 +2370,86 @@ impl GuiState {
         let tab_h = self.tab_row_height();
         let insp_h = self.inspector_height();
 
-        // Row 1: Action buttons + Whitelist button (left) & filter checkboxes (right)
+        // Row 1: Action buttons + Whitelist button (left) & context filter / checkboxes (right)
         let tb_y = hdr_h + self.scale(3);
         let btn_h = tb_h - self.scale(6);
+        let active_tab = self.active_tab.get();
         let mut x = pad;
 
-        let arm_w = self.scale(160);
+        let compact = w < self.scale(1060) && active_tab == ViewTab::Inputs;
+        let arm_w = self.scale(if compact { 134 } else { 150 });
         let _ = MoveWindow(self.hwnd_btn_arm.get(), x, tb_y, arm_w, btn_h, 1);
         x += arm_w + gap;
 
-        let pause_w = self.scale(152);
+        let pause_w = self.scale(if compact { 126 } else { 140 });
         let _ = MoveWindow(self.hwnd_btn_pause.get(), x, tb_y, pause_w, btn_h, 1);
         x += pause_w + gap;
 
-        let save_w = self.scale(150);
+        let save_w = self.scale(if compact { 148 } else { 154 });
         let _ = MoveWindow(self.hwnd_btn_save.get(), x, tb_y, save_w, btn_h, 1);
         x += save_w + gap;
 
-        let wl_w = self.scale(138);
+        let wl_w = self.scale(if compact { 118 } else { 130 });
         let _ = MoveWindow(self.hwnd_btn_whitelist.get(), x, tb_y, wl_w, btn_h, 1);
+        x += wl_w + gap;
 
-        let chk_moves_w = self.scale(152);
-        let chk_idle_w = self.scale(164);
-        let chk_moves_x = (w - pad - chk_moves_w).max(x + wl_w + gap + chk_idle_w + gap);
-        let chk_idle_x = (chk_moves_x - gap - chk_idle_w).max(x + wl_w + gap);
+        let show_filter = matches!(active_tab, ViewTab::Inputs | ViewTab::Network | ViewTab::Audit);
+        let show_idle_chk = matches!(active_tab, ViewTab::Inputs | ViewTab::Spikes);
+        let show_moves_chk = active_tab == ViewTab::Inputs;
 
-        let _ = MoveWindow(
-            self.hwnd_chk_idle.get(),
-            chk_idle_x,
-            tb_y,
-            chk_idle_w,
-            btn_h,
-            1,
-        );
-        let _ = MoveWindow(
-            self.hwnd_chk_moves.get(),
-            chk_moves_x,
-            tb_y,
-            chk_moves_w,
-            btn_h,
-            1,
-        );
+        let mut right_edge = w - pad;
+        if show_moves_chk {
+            let chk_moves_w = self.scale(if compact { 146 } else { 152 });
+            let chk_moves_x = (right_edge - chk_moves_w).max(x);
+            let _ = MoveWindow(
+                self.hwnd_chk_moves.get(),
+                chk_moves_x,
+                tb_y,
+                chk_moves_w,
+                btn_h,
+                1,
+            );
+            let _ = ShowWindow(self.hwnd_chk_moves.get(), SW_SHOW);
+            right_edge = chk_moves_x - gap;
+        } else {
+            let _ = ShowWindow(self.hwnd_chk_moves.get(), SW_HIDE);
+        }
 
-        // Row 2: View mode tabs (left) + optional [ Unpin ] pill + [ PL | EN ] switcher (right)
+        if show_idle_chk {
+            let chk_idle_w = self.scale(if compact { 144 } else { 158 });
+            let chk_idle_x = (right_edge - chk_idle_w).max(x);
+            let _ = MoveWindow(
+                self.hwnd_chk_idle.get(),
+                chk_idle_x,
+                tb_y,
+                chk_idle_w,
+                btn_h,
+                1,
+            );
+            let _ = ShowWindow(self.hwnd_chk_idle.get(), SW_SHOW);
+            right_edge = chk_idle_x - gap;
+        } else {
+            let _ = ShowWindow(self.hwnd_chk_idle.get(), SW_HIDE);
+        }
+
+        if show_filter {
+            let filter_w = if active_tab == ViewTab::Inputs {
+                (right_edge - x).clamp(self.scale(96), self.scale(205))
+            } else {
+                self.scale(215).min((right_edge - x).max(self.scale(140)))
+            };
+            let filter_x = if active_tab == ViewTab::Inputs {
+                x
+            } else {
+                (right_edge - filter_w).max(x)
+            };
+            let _ = MoveWindow(self.hwnd_btn_filter.get(), filter_x, tb_y, filter_w, btn_h, 1);
+            let _ = ShowWindow(self.hwnd_btn_filter.get(), SW_SHOW);
+        } else {
+            let _ = ShowWindow(self.hwnd_btn_filter.get(), SW_HIDE);
+        }
+
+        // Row 2: 6 View mode tabs (left) + optional [ Unpin ] pill + [ PL | EN ] switcher (right)
         let tab_y = hdr_h + tb_h + self.scale(2);
         let tab_item_h = tab_h - self.scale(2);
         let lang_btn_w = self.scale(38);
@@ -2149,8 +2474,8 @@ impl GuiState {
 
         let is_pinned = self.table_meta.borrow().pinned.is_some();
         let right_controls_left = if is_pinned {
-            let unpin_w = self.scale(128);
-            let unpin_x = (pl_x - gap - unpin_w).max(pad + self.scale(310));
+            let unpin_w = self.scale(124);
+            let unpin_x = (pl_x - gap - unpin_w).max(pad + self.scale(480));
             let _ = MoveWindow(
                 self.hwnd_btn_unpin.get(),
                 unpin_x,
@@ -2166,24 +2491,30 @@ impl GuiState {
             pl_x
         };
 
-        let max_tabs_right = (right_controls_left - self.scale(8)).max(pad + self.scale(300));
+        let max_tabs_right = (right_controls_left - self.scale(8)).max(pad + self.scale(420));
         let tab_gap = self.scale(4);
-        let avail_tabs_w = max_tabs_right - pad - 3 * tab_gap;
+        let avail_tabs_w = max_tabs_right - pad - 5 * tab_gap;
         let desired = [
-            self.scale(190),
-            self.scale(262),
-            self.scale(168),
-            self.scale(120),
+            self.scale(178),
+            self.scale(152),
+            self.scale(124),
+            self.scale(152),
+            self.scale(114),
+            self.scale(114),
         ];
         let desired_sum: i32 = desired.iter().sum();
-        let widths: [i32; 4] = if avail_tabs_w >= desired_sum {
+        let widths: [i32; 6] = if avail_tabs_w >= desired_sum {
             desired
         } else {
-            let t1 = (avail_tabs_w * desired[0]) / desired_sum;
-            let t2 = (avail_tabs_w * desired[1]) / desired_sum;
-            let t3 = (avail_tabs_w * desired[2]) / desired_sum;
-            let t4 = (avail_tabs_w - t1 - t2 - t3).max(self.scale(80));
-            [t1, t2, t3, t4]
+            let mut out = [0i32; 6];
+            let mut used = 0i32;
+            for i in 0..5 {
+                let tw = ((avail_tabs_w * desired[i]) / desired_sum).max(self.scale(72));
+                out[i] = tw;
+                used += tw;
+            }
+            out[5] = (avail_tabs_w - used).max(self.scale(72));
+            out
         };
 
         let mut tx = pad;
@@ -2191,6 +2522,8 @@ impl GuiState {
             self.hwnd_tab_inputs.get(),
             self.hwnd_tab_spikes.get(),
             self.hwnd_tab_procs.get(),
+            self.hwnd_tab_network.get(),
+            self.hwnd_tab_audit.get(),
             self.hwnd_tab_debloat.get(),
         ];
         for (tab_hwnd, tw) in tab_hwnds.iter().zip(widths.iter()) {
@@ -2731,6 +3064,299 @@ impl GuiState {
         }
     }
 
+    fn prepare_network_row(conn: &NetConnEntry, is_whitelisted: bool, lang: Lang) -> PreparedRow {
+        let highlight = if is_whitelisted {
+            RowHighlight::ProcessWhitelisted
+        } else {
+            match conn.alert {
+                NetAlertLevel::High => RowHighlight::NetHigh,
+                NetAlertLevel::Warning => RowHighlight::NetWarning,
+                NetAlertLevel::Info => RowHighlight::NetInfo,
+                NetAlertLevel::None => RowHighlight::Normal,
+            }
+        };
+
+        let dir_prefix = match conn.alert {
+            NetAlertLevel::High => "! ",
+            NetAlertLevel::Warning => "▲ ",
+            NetAlertLevel::Info => "• ",
+            NetAlertLevel::None => "",
+        };
+        let dir_col = format!("{}{}", dir_prefix, conn.direction.label(lang));
+        let proc_base = if conn.process_name.is_empty() {
+            format!("PID {}", conn.pid)
+        } else {
+            format!("{} ({})", conn.process_name, conn.pid)
+        };
+        let proc_col = if is_whitelisted {
+            match lang {
+                Lang::Pl => format!("{} [ignorowany]", proc_base),
+                Lang::En => format!("{} [whitelisted]", proc_base),
+            }
+        } else if conn.is_unsigned {
+            match lang {
+                Lang::Pl => format!("{} [NIEPODPISANY]", proc_base),
+                Lang::En => format!("{} [UNSIGNED]", proc_base),
+            }
+        } else {
+            proc_base.clone()
+        };
+
+        let zone_lbl = conn.zone.label(lang);
+        let reason = conn.alert_reason_for(lang);
+        let detail_col = if reason.is_empty() {
+            if conn.state_str.is_empty() {
+                zone_lbl.to_string()
+            } else {
+                format!("{} ({})", zone_lbl, conn.state_str)
+            }
+        } else {
+            format!("{} — {}", zone_lbl, reason)
+        };
+
+        let idle_note = if conn.idle_secs_when_opened > 0 {
+            match lang {
+                Lang::Pl => format!(" | Idle przy otwarciu: {}", format_idle(conn.idle_secs_when_opened, lang)),
+                Lang::En => format!(" | Idle when opened: {}", format_idle(conn.idle_secs_when_opened, lang)),
+            }
+        } else {
+            String::new()
+        };
+
+        let full_inspector = match lang {
+            Lang::Pl => format!(
+                "[Sieć] {} | {} | {} | Lokalny: {} → Zdalny: {} ({}){}\r\nAlert / Strefa: {} | Ścieżka .exe: {}",
+                dir_col,
+                proc_col,
+                conn.protocol,
+                conn.local_addr,
+                conn.remote_addr,
+                conn.state_str,
+                idle_note,
+                detail_col,
+                if conn.exe_path.is_empty() {
+                    "(brak dostępu / proces systemowy)"
+                } else {
+                    &conn.exe_path
+                }
+            ),
+            Lang::En => format!(
+                "[Network] {} | {} | {} | Local: {} → Remote: {} ({}){}\r\nAlert / Zone: {} | .exe path: {}",
+                dir_col,
+                proc_col,
+                conn.protocol,
+                conn.local_addr,
+                conn.remote_addr,
+                conn.state_str,
+                idle_note,
+                detail_col,
+                if conn.exe_path.is_empty() {
+                    "(no access / system process)"
+                } else {
+                    &conn.exe_path
+                }
+            ),
+        };
+
+        let mut copy_fields = match lang {
+            Lang::Pl => vec![
+                ("Kierunek".to_string(), conn.direction.label(lang).to_string()),
+                ("Proces".to_string(), conn.process_name.clone()),
+                ("PID".to_string(), conn.pid.to_string()),
+                ("Lokalny adres".to_string(), conn.local_addr.clone()),
+                ("Zdalny adres".to_string(), conn.remote_addr.clone()),
+                ("Strefa / Szczegóły".to_string(), detail_col.clone()),
+            ],
+            Lang::En => vec![
+                ("Direction".to_string(), conn.direction.label(lang).to_string()),
+                ("Process".to_string(), conn.process_name.clone()),
+                ("PID".to_string(), conn.pid.to_string()),
+                ("Local Address".to_string(), conn.local_addr.clone()),
+                ("Remote Address".to_string(), conn.remote_addr.clone()),
+                ("Zone / Detail".to_string(), detail_col.clone()),
+            ],
+        };
+        if !conn.exe_path.is_empty() {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Ścieżka .exe".to_string(),
+                    Lang::En => "Executable path".to_string(),
+                },
+                conn.exe_path.clone(),
+            ));
+        }
+
+        let wl_key = if !conn.process_name.is_empty() {
+            normalize_process_key(&conn.process_name)
+        } else if !conn.exe_path.is_empty() {
+            normalize_process_key(&conn.exe_path)
+        } else {
+            String::new()
+        };
+
+        PreparedRow {
+            entity_id: conn.id,
+            highlight,
+            cells: vec![
+                dir_col,
+                proc_col,
+                conn.protocol.clone(),
+                conn.local_addr.clone(),
+                conn.remote_addr.clone(),
+                detail_col,
+            ],
+            detail_text: full_inspector,
+            copy_fields,
+            whitelist_key: wl_key,
+            raw_proc_name: conn.process_name.clone(),
+            raw_exe_path: conn.exe_path.clone(),
+            debloat: None,
+        }
+    }
+
+    fn prepare_audit_row(entry: &AuditEntry, lang: Lang) -> PreparedRow {
+        let highlight = match entry.signature {
+            SignatureStatus::NotSigned | SignatureStatus::Untrusted => RowHighlight::AuditUnsigned,
+            SignatureStatus::Valid => RowHighlight::AuditValid,
+            SignatureStatus::Unknown => RowHighlight::Normal,
+        };
+        let kind_col = entry.kind.label(lang).to_string();
+        let sig_col = entry.signature.label(lang).to_string();
+        let path_or_cmd = if !entry.exe_path.is_empty() {
+            entry.exe_path.clone()
+        } else {
+            entry.command_line.clone()
+        };
+        let signer_note = if entry.signer.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", entry.signer)
+        };
+
+        let full_inspector = match lang {
+            Lang::Pl => format!(
+                "[Audyt: {}] {} | Podpis: {}{} | Lokalizacja / PID: {}\r\nŚcieżka .exe: {} | Polecenie: {}",
+                kind_col,
+                entry.name,
+                sig_col,
+                signer_note,
+                entry.detail,
+                if entry.exe_path.is_empty() { "-" } else { &entry.exe_path },
+                if entry.command_line.is_empty() { "-" } else { &entry.command_line }
+            ),
+            Lang::En => format!(
+                "[Audit: {}] {} | Signature: {}{} | Location / PID: {}\r\n.exe path: {} | Command: {}",
+                kind_col,
+                entry.name,
+                sig_col,
+                signer_note,
+                entry.detail,
+                if entry.exe_path.is_empty() { "-" } else { &entry.exe_path },
+                if entry.command_line.is_empty() { "-" } else { &entry.command_line }
+            ),
+        };
+
+        let mut copy_fields = match lang {
+            Lang::Pl => vec![
+                ("Kategoria".to_string(), kind_col.clone()),
+                ("Nazwa".to_string(), entry.name.clone()),
+                ("Podpis".to_string(), sig_col.clone()),
+                ("Lokalizacja / PID".to_string(), entry.detail.clone()),
+            ],
+            Lang::En => vec![
+                ("Category".to_string(), kind_col.clone()),
+                ("Name".to_string(), entry.name.clone()),
+                ("Signature".to_string(), sig_col.clone()),
+                ("Location / PID".to_string(), entry.detail.clone()),
+            ],
+        };
+        if !entry.exe_path.is_empty() {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Ścieżka .exe".to_string(),
+                    Lang::En => "Executable path".to_string(),
+                },
+                entry.exe_path.clone(),
+            ));
+        }
+        if !entry.command_line.is_empty() && entry.command_line != entry.exe_path {
+            copy_fields.push((
+                match lang {
+                    Lang::Pl => "Polecenie".to_string(),
+                    Lang::En => "Command line".to_string(),
+                },
+                entry.command_line.clone(),
+            ));
+        }
+
+        let wl_key = if !entry.exe_path.is_empty() {
+            normalize_process_key(&entry.exe_path)
+        } else if entry.name.to_ascii_lowercase().ends_with(".exe") {
+            normalize_process_key(&entry.name)
+        } else {
+            String::new()
+        };
+
+        PreparedRow {
+            entity_id: stable_audit_id(entry),
+            highlight,
+            cells: vec![
+                kind_col,
+                entry.name.clone(),
+                sig_col,
+                entry.detail.clone(),
+                path_or_cmd,
+            ],
+            detail_text: full_inspector,
+            copy_fields,
+            whitelist_key: wl_key,
+            raw_proc_name: entry.name.clone(),
+            raw_exe_path: entry.exe_path.clone(),
+            debloat: None,
+        }
+    }
+
+    fn build_frozen_network_rows(
+        frozen_ids: &[u64],
+        prev_rows: &[PreparedRow],
+        live_conns: &[NetConnEntry],
+        whitelist: &BTreeSet<String>,
+        lang: Lang,
+    ) -> Vec<PreparedRow> {
+        let mut out = Vec::with_capacity(frozen_ids.len());
+        for &eid in frozen_ids {
+            if let Some(c) = live_conns.iter().find(|c| c.id == eid) {
+                let wl_key = if !c.process_name.is_empty() {
+                    normalize_process_key(&c.process_name)
+                } else {
+                    normalize_process_key(&c.exe_path)
+                };
+                let is_wl = !wl_key.is_empty() && whitelist.contains(&wl_key);
+                out.push(Self::prepare_network_row(c, is_wl, lang));
+            } else if let Some(prev) = prev_rows.iter().find(|r| r.entity_id == eid) {
+                out.push(prev.clone());
+            }
+        }
+        out
+    }
+
+    fn build_frozen_audit_rows(
+        frozen_ids: &[u64],
+        prev_rows: &[PreparedRow],
+        live_entries: &[AuditEntry],
+        lang: Lang,
+    ) -> Vec<PreparedRow> {
+        let mut out = Vec::with_capacity(frozen_ids.len());
+        for &eid in frozen_ids {
+            if let Some(e) = live_entries.iter().find(|e| stable_audit_id(e) == eid) {
+                out.push(Self::prepare_audit_row(e, lang));
+            } else if let Some(prev) = prev_rows.iter().find(|r| r.entity_id == eid) {
+                out.push(prev.clone());
+            }
+        }
+        out
+    }
+
     fn build_frozen_debloat_rows(
         frozen_ids: &[u64],
         prev_rows: &[PreparedRow],
@@ -2857,7 +3483,15 @@ impl GuiState {
             (
                 prev.paused,
                 prev.is_pinned,
-                (prev.inputs_count, prev.spikes_count, prev.procs_count, prev.debloat_count),
+                (
+                    prev.inputs_count,
+                    prev.spikes_count,
+                    prev.procs_count,
+                    prev.net_count,
+                    prev.net_alerts_count,
+                    prev.audit_count,
+                    prev.debloat_count,
+                ),
                 prev.whitelist_count,
                 (
                     prev.only_idle_filter,
@@ -2866,6 +3500,10 @@ impl GuiState {
                 ),
             )
         };
+
+        let cur_inputs_filter = self.inputs_filter.get();
+        let cur_network_filter = self.network_filter.get();
+        let cur_audit_filter = self.audit_filter.get();
 
         let (new_snap, maybe_rows) = {
             let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2883,6 +3521,7 @@ impl GuiState {
                         && (log_moves
                             || e.kind != InputEventKind::MouseMove
                             || e.idle_secs_before >= 5)
+                        && cur_inputs_filter.matches(e)
                 })
                 .count();
             let spikes_matching = st
@@ -2891,6 +3530,16 @@ impl GuiState {
                 .filter(|s| !only_idle || s.idle_secs >= idle_thresh)
                 .count();
             let procs_count = st.top_processes.len();
+            let net_matching = st
+                .net_connections
+                .iter()
+                .filter(|c| cur_network_filter.matches(c))
+                .count();
+            let audit_matching = st
+                .audit_entries
+                .iter()
+                .filter(|e| cur_audit_filter.matches(e))
+                .count();
 
             let snap = HeaderSnapshot {
                 paused,
@@ -2916,6 +3565,9 @@ impl GuiState {
                 inputs_count: inputs_matching,
                 spikes_count: spikes_matching,
                 procs_count,
+                net_count: net_matching,
+                net_alerts_count: st.net_alerts_count,
+                audit_count: audit_matching,
                 whitelist_count: wl_count,
                 debloat_count: st.debloat_services.len(),
             };
@@ -2927,6 +3579,7 @@ impl GuiState {
                     oldest_id: st.inputs.back().map(|e| e.id).unwrap_or(0),
                     only_idle,
                     log_moves,
+                    inputs_filter: cur_inputs_filter,
                     wl_fp,
                 },
                 ViewTab::Spikes => ViewSignature::Spikes {
@@ -2950,6 +3603,15 @@ impl GuiState {
                         wl_fp,
                     }
                 }
+                ViewTab::Network => ViewSignature::Network {
+                    fp: net_conn_fingerprint(&st.net_connections),
+                    filter: cur_network_filter,
+                    wl_fp,
+                },
+                ViewTab::Audit => ViewSignature::Audit {
+                    fp: audit_fingerprint(&st.audit_entries),
+                    filter: cur_audit_filter,
+                },
                 ViewTab::Debloat => ViewSignature::Debloat {
                     fp: debloat_fingerprint(&st.debloat_services),
                 },
@@ -3003,6 +3665,37 @@ impl GuiState {
                             None
                         }
                     }
+                    ViewTab::Network => {
+                        if force_table || new_sig != last_sig {
+                            Some((
+                                new_sig,
+                                Self::build_frozen_network_rows(
+                                    &pin.frozen_row_ids,
+                                    &prev_rows_for_freeze,
+                                    &st.net_connections,
+                                    &st.whitelist,
+                                    lang,
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    ViewTab::Audit => {
+                        if force_table || new_sig != last_sig {
+                            Some((
+                                new_sig,
+                                Self::build_frozen_audit_rows(
+                                    &pin.frozen_row_ids,
+                                    &prev_rows_for_freeze,
+                                    &st.audit_entries,
+                                    lang,
+                                ),
+                            ))
+                        } else {
+                            None
+                        }
+                    }
                     ViewTab::Debloat => {
                         if force_table || new_sig != last_sig {
                             Some((
@@ -3029,6 +3722,7 @@ impl GuiState {
                                 && (log_moves
                                     || e.kind != InputEventKind::MouseMove
                                     || e.idle_secs_before >= 5)
+                                && cur_inputs_filter.matches(e)
                         })
                         .take(MAX_DISPLAY_ROWS)
                         .map(|e| Self::prepare_input_row(e, lang))
@@ -3050,6 +3744,28 @@ impl GuiState {
                             Self::prepare_process_row(p, is_wl, lang)
                         })
                         .collect(),
+                    ViewTab::Network => st
+                        .net_connections
+                        .iter()
+                        .filter(|c| cur_network_filter.matches(c))
+                        .take(MAX_DISPLAY_ROWS)
+                        .map(|c| {
+                            let wl_key = if !c.process_name.is_empty() {
+                                normalize_process_key(&c.process_name)
+                            } else {
+                                normalize_process_key(&c.exe_path)
+                            };
+                            let is_wl = !wl_key.is_empty() && st.whitelist.contains(&wl_key);
+                            Self::prepare_network_row(c, is_wl, lang)
+                        })
+                        .collect(),
+                    ViewTab::Audit => st
+                        .audit_entries
+                        .iter()
+                        .filter(|e| cur_audit_filter.matches(e))
+                        .take(MAX_DISPLAY_ROWS)
+                        .map(|e| Self::prepare_audit_row(e, lang))
+                        .collect(),
                     ViewTab::Debloat => st
                         .debloat_services
                         .iter()
@@ -3068,6 +3784,9 @@ impl GuiState {
             new_snap.inputs_count,
             new_snap.spikes_count,
             new_snap.procs_count,
+            new_snap.net_count,
+            new_snap.net_alerts_count,
+            new_snap.audit_count,
             new_snap.debloat_count,
         );
         let new_wl_count = new_snap.whitelist_count;
@@ -3110,11 +3829,14 @@ impl GuiState {
             let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_tab_network.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_tab_audit.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_tab_debloat.get(), null(), 0);
         }
         if force_table {
             let _ = InvalidateRect(self.hwnd_btn_arm.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_btn_save.get(), null(), 0);
+            let _ = InvalidateRect(self.hwnd_btn_filter.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_btn_lang_pl.get(), null(), 0);
             let _ = InvalidateRect(self.hwnd_btn_lang_en.get(), null(), 0);
         }
@@ -4123,6 +4845,67 @@ impl GuiState {
                 1
             }
 
+            IDC_BTN_FILTER => {
+                let (label, is_active_filter) = match self.active_tab.get() {
+                    ViewTab::Inputs => {
+                        let f = self.inputs_filter.get();
+                        (f.label(lang), f != InputsFilter::All)
+                    }
+                    ViewTab::Network => {
+                        let f = self.network_filter.get();
+                        (f.label(lang), f != NetworkFilter::All)
+                    }
+                    ViewTab::Audit => {
+                        let f = self.audit_filter.get();
+                        (f.label(lang), f != AuditFilter::All)
+                    }
+                    _ => ("", false),
+                };
+                let bg_br = if pressed {
+                    self.gdi.br_bg_btn_pressed
+                } else if is_active_filter {
+                    self.gdi.br_bg_btn_whitelist_active
+                } else {
+                    self.gdi.br_bg_btn
+                };
+                let border_br = if is_active_filter {
+                    self.gdi.br_accent_blue
+                } else {
+                    self.gdi.br_border_light
+                };
+                let text_clr = if is_active_filter {
+                    CLR_ACCENT_CYAN_TEXT
+                } else {
+                    CLR_TEXT_PRIMARY
+                };
+                let _ = FillRect(hdc, &rc, bg_br);
+                let _ = FrameRect(hdc, &rc, border_br);
+                let _ = SelectObject(
+                    hdc,
+                    if is_active_filter {
+                        self.gdi.font_bold
+                    } else {
+                        self.gdi.font_ui
+                    },
+                );
+                let _ = SetTextColor(hdc, text_clr);
+                let wide = to_wide(&format!("▾ {}", label));
+                let mut text_rc = RECT {
+                    left: rc.left + self.scale(6),
+                    top: rc.top,
+                    right: rc.right - self.scale(6),
+                    bottom: rc.bottom,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    wide.as_ptr(),
+                    -1,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+                1
+            }
+
             IDC_BTN_UNPIN => {
                 let label = match lang {
                     Lang::Pl => "📌 Odepnij wiersz",
@@ -4237,35 +5020,81 @@ impl GuiState {
                 1
             }
 
-            IDC_TAB_INPUTS | IDC_TAB_SPIKES | IDC_TAB_PROCS | IDC_TAB_DEBLOAT => {
-                let (tab_kind, title) = match (id, lang) {
+            IDC_TAB_INPUTS
+            | IDC_TAB_SPIKES
+            | IDC_TAB_PROCS
+            | IDC_TAB_NETWORK
+            | IDC_TAB_AUDIT
+            | IDC_TAB_DEBLOAT => {
+                let (tab_kind, title, has_alert) = match (id, lang) {
                     (IDC_TAB_DEBLOAT, _) => (
                         ViewTab::Debloat,
                         format!("Debloat ({})", snap.debloat_count),
+                        false,
                     ),
                     (IDC_TAB_INPUTS, Lang::Pl) => (
                         ViewTab::Inputs,
                         format!("Kliknięcia i Mysz ({})", snap.inputs_count),
+                        false,
                     ),
                     (IDC_TAB_INPUTS, Lang::En) => (
                         ViewTab::Inputs,
                         format!("Clicks & Mouse ({})", snap.inputs_count),
+                        false,
                     ),
                     (IDC_TAB_SPIKES, Lang::Pl) => (
                         ViewTab::Spikes,
-                        format!("Nagłe Skoki: CPU / Dysk / Sieć ({})", snap.spikes_count),
+                        format!("Nagłe Skoki ({})", snap.spikes_count),
+                        false,
                     ),
                     (IDC_TAB_SPIKES, Lang::En) => (
                         ViewTab::Spikes,
-                        format!("Resource Spikes: CPU / Disk / Net ({})", snap.spikes_count),
+                        format!("Resource Spikes ({})", snap.spikes_count),
+                        false,
                     ),
-                    (_, Lang::Pl) => (
+                    (IDC_TAB_PROCS, Lang::Pl) => (
                         ViewTab::Processes,
-                        format!("Procesy na żywo ({})", snap.procs_count),
+                        format!("Procesy ({})", snap.procs_count),
+                        false,
+                    ),
+                    (IDC_TAB_PROCS, Lang::En) => (
+                        ViewTab::Processes,
+                        format!("Processes ({})", snap.procs_count),
+                        false,
+                    ),
+                    (IDC_TAB_NETWORK, Lang::Pl) => {
+                        let base = format!("Sieć ({})", snap.net_count);
+                        if snap.net_alerts_count > 0 {
+                            (
+                                ViewTab::Network,
+                                format!("{} • !{}", base, snap.net_alerts_count),
+                                true,
+                            )
+                        } else {
+                            (ViewTab::Network, base, false)
+                        }
+                    }
+                    (IDC_TAB_NETWORK, Lang::En) => {
+                        let base = format!("Network ({})", snap.net_count);
+                        if snap.net_alerts_count > 0 {
+                            (
+                                ViewTab::Network,
+                                format!("{} • !{}", base, snap.net_alerts_count),
+                                true,
+                            )
+                        } else {
+                            (ViewTab::Network, base, false)
+                        }
+                    }
+                    (_, Lang::Pl) => (
+                        ViewTab::Audit,
+                        format!("Audyt ({})", snap.audit_count),
+                        false,
                     ),
                     (_, Lang::En) => (
-                        ViewTab::Processes,
-                        format!("Live Processes ({})", snap.procs_count),
+                        ViewTab::Audit,
+                        format!("Audit ({})", snap.audit_count),
+                        false,
                     ),
                 };
                 let is_active = self.active_tab.get() == tab_kind;
@@ -4287,12 +5116,17 @@ impl GuiState {
                         right: rc.right - 1,
                         bottom: rc.bottom,
                     };
-                    let _ = FillRect(hdc, &bar_rc, self.gdi.br_accent_blue);
+                    let bar_br = if has_alert {
+                        self.gdi.br_accent_amber
+                    } else {
+                        self.gdi.br_accent_blue
+                    };
+                    let _ = FillRect(hdc, &bar_rc, bar_br);
                 }
 
                 let _ = SelectObject(
                     hdc,
-                    if is_active {
+                    if is_active || has_alert {
                         self.gdi.font_bold
                     } else {
                         self.gdi.font_ui
@@ -4300,7 +5134,9 @@ impl GuiState {
                 );
                 let _ = SetTextColor(
                     hdc,
-                    if is_active {
+                    if has_alert {
+                        CLR_ACCENT_ORANGE
+                    } else if is_active {
                         CLR_TEXT_PRIMARY
                     } else {
                         CLR_TEXT_SECONDARY
@@ -4424,6 +5260,11 @@ impl GuiState {
                         RowHighlight::ProcessWhitelisted => self.gdi.br_row_whitelist,
                         RowHighlight::DebloatEnabled => self.gdi.br_row_bottom,
                         RowHighlight::DebloatDisabled => self.gdi.br_row_spike_disk,
+                        RowHighlight::NetHigh => self.gdi.br_row_touch,
+                        RowHighlight::NetWarning => self.gdi.br_row_bottom,
+                        RowHighlight::NetInfo => self.gdi.br_row_spike_net,
+                        RowHighlight::AuditUnsigned => self.gdi.br_row_touch,
+                        RowHighlight::AuditValid => self.gdi.br_row_spike_disk,
                     }
                 };
                 let _ = FillRect(hdc, &rc, bg_br);
@@ -4443,6 +5284,11 @@ impl GuiState {
                         RowHighlight::ProcessWhitelisted => Some(self.gdi.br_border_light),
                         RowHighlight::DebloatEnabled => Some(self.gdi.br_accent_amber),
                         RowHighlight::DebloatDisabled => Some(self.gdi.br_accent_green),
+                        RowHighlight::NetHigh => Some(self.gdi.br_accent_red),
+                        RowHighlight::NetWarning => Some(self.gdi.br_accent_amber),
+                        RowHighlight::NetInfo => Some(self.gdi.br_accent_amber),
+                        RowHighlight::AuditUnsigned => Some(self.gdi.br_accent_red),
+                        RowHighlight::AuditValid => Some(self.gdi.br_accent_green),
                     }
                 };
                 if let Some(abr) = accent_br {
@@ -4549,6 +5395,53 @@ impl GuiState {
                         (ViewTab::Processes, 2) if hl == RowHighlight::ProcessHot => {
                             (self.gdi.font_bold, CLR_ACCENT_CYAN_TEXT)
                         }
+                        (ViewTab::Network, 0) => (
+                            self.gdi.font_bold,
+                            match hl {
+                                RowHighlight::NetHigh => CLR_ACCENT_RED_TEXT,
+                                RowHighlight::NetWarning => CLR_ACCENT_ORANGE,
+                                RowHighlight::NetInfo => CLR_ACCENT_AMBER_TEXT,
+                                RowHighlight::ProcessWhitelisted => CLR_ROW_WHITELIST_FG,
+                                _ => CLR_TEXT_SECONDARY,
+                            },
+                        ),
+                        (ViewTab::Network, 1) => (
+                            self.gdi.font_bold,
+                            if hl == RowHighlight::ProcessWhitelisted {
+                                CLR_ROW_WHITELIST_FG
+                            } else {
+                                CLR_TEXT_PRIMARY
+                            },
+                        ),
+                        (ViewTab::Network, 5)
+                            if matches!(
+                                hl,
+                                RowHighlight::NetHigh
+                                    | RowHighlight::NetWarning
+                                    | RowHighlight::NetInfo
+                            ) =>
+                        {
+                            (self.gdi.font_ui, hl.semantic_text_color())
+                        }
+                        (ViewTab::Audit, 0) => {
+                            let cat_clr = if text == "Autostart" || text == "Startup" {
+                                CLR_ACCENT_PURPLE_TEXT
+                            } else if text.starts_with("Usługa") || text.starts_with("3rd") {
+                                CLR_ACCENT_CYAN_TEXT
+                            } else {
+                                CLR_ACCENT_RED_TEXT
+                            };
+                            (self.gdi.font_bold, cat_clr)
+                        }
+                        (ViewTab::Audit, 1) => (self.gdi.font_bold, CLR_TEXT_PRIMARY),
+                        (ViewTab::Audit, 2) => (
+                            self.gdi.font_bold,
+                            match hl {
+                                RowHighlight::AuditUnsigned => CLR_ACCENT_RED_TEXT,
+                                RowHighlight::AuditValid => CLR_ACCENT_GREEN,
+                                _ => CLR_TEXT_SECONDARY,
+                            },
+                        ),
                         (ViewTab::Debloat, 0) => {
                             let kind_clr = if text == "Rejestr" || text == "Registry" {
                                 CLR_ACCENT_PURPLE_TEXT
@@ -4637,6 +5530,17 @@ impl GuiState {
             IDC_BTN_WHITELIST => {
                 self.show_whitelist_toolbar_menu();
             }
+            IDC_BTN_FILTER => {
+                match self.active_tab.get() {
+                    ViewTab::Inputs => self.inputs_filter.set(self.inputs_filter.get().next()),
+                    ViewTab::Network => self.network_filter.set(self.network_filter.get().next()),
+                    ViewTab::Audit => self.audit_filter.set(self.audit_filter.get().next()),
+                    _ => {}
+                }
+                self.table_meta.borrow_mut().pinned = None;
+                self.layout_children();
+                self.refresh_ui(true);
+            }
             IDC_BTN_UNPIN => {
                 self.unpin_and_resume(false);
             }
@@ -4661,6 +5565,8 @@ impl GuiState {
             IDC_TAB_INPUTS => self.switch_tab(ViewTab::Inputs),
             IDC_TAB_SPIKES => self.switch_tab(ViewTab::Spikes),
             IDC_TAB_PROCS => self.switch_tab(ViewTab::Processes),
+            IDC_TAB_NETWORK => self.switch_tab(ViewTab::Network),
+            IDC_TAB_AUDIT => self.switch_tab(ViewTab::Audit),
             IDC_TAB_DEBLOAT => self.switch_tab(ViewTab::Debloat),
             IDC_BTN_LANG_PL => self.set_language(Lang::Pl),
             IDC_BTN_LANG_EN => self.set_language(Lang::En),
@@ -4691,12 +5597,15 @@ impl GuiState {
         let _ = InvalidateRect(self.hwnd_btn_pause.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_save.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_whitelist.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_btn_filter.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_unpin.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_chk_idle.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_chk_moves.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_network.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_audit.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_debloat.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_lang_pl.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_btn_lang_en.get(), null(), 0);
@@ -4714,6 +5623,9 @@ impl GuiState {
         }
         if tab == ViewTab::Debloat && !self.preview_mode {
             crate::debloat::refresh_debloat_services(&self.ctx);
+        } else if tab == ViewTab::Audit && !self.preview_mode && !self.audit_loaded.get() {
+            crate::audit::refresh_audit_entries(&self.ctx);
+            self.audit_loaded.set(true);
         }
         self.inspector_override_until_ms.set(0);
         self.layout_children();
@@ -4724,9 +5636,12 @@ impl GuiState {
         if !hwnd.is_null() {
             let _ = InvalidateRect(hwnd, null(), 0);
         }
+        let _ = InvalidateRect(self.hwnd_btn_filter.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_inputs.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_spikes.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_procs.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_network.get(), null(), 0);
+        let _ = InvalidateRect(self.hwnd_tab_audit.get(), null(), 0);
         let _ = InvalidateRect(self.hwnd_tab_debloat.get(), null(), 0);
     }
 
@@ -4996,6 +5911,50 @@ impl GuiState {
             }
         }
 
+        let resolved_exe_path: String = if !row.raw_exe_path.is_empty() {
+            row.raw_exe_path.clone()
+        } else if !row.raw_proc_name.is_empty() {
+            let target_key = normalize_process_key(&row.raw_proc_name);
+            if target_key.is_empty() {
+                String::new()
+            } else {
+                let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.top_processes
+                    .iter()
+                    .find(|p| {
+                        !p.exe_path.is_empty()
+                            && normalize_process_key(&p.name) == target_key
+                    })
+                    .map(|p| p.exe_path.clone())
+                    .unwrap_or_default()
+            }
+        } else {
+            String::new()
+        };
+
+        if !resolved_exe_path.is_empty() {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            let open_exp_lbl = to_wide(match lang {
+                Lang::Pl => "Otwórz lokalizację pliku w Eksploratorze",
+                Lang::En => "Open file location in Explorer",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_EXPLORER, open_exp_lbl.as_ptr());
+            let sha_lbl = to_wide(match lang {
+                Lang::Pl => "Kopiuj SHA-256 pliku .exe",
+                Lang::En => "Copy .exe SHA-256 hash",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_COPY_SHA256, sha_lbl.as_ptr());
+        }
+
+        if self.active_tab.get() == ViewTab::Audit {
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+            let audit_ref_lbl = to_wide(match lang {
+                Lang::Pl => "Odśwież audyt",
+                Lang::En => "Refresh audit",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_AUDIT_REFRESH, audit_ref_lbl.as_ptr());
+        }
+
         let currently_whitelisted = if !row.whitelist_key.is_empty() {
             let st = self.ctx.state.lock().unwrap_or_else(|e| e.into_inner());
             st.is_whitelisted(&row.whitelist_key)
@@ -5098,6 +6057,35 @@ impl GuiState {
                 };
                 self.set_inspector_feedback(&msg);
             }
+        } else if cmd == CMD_OPEN_EXPLORER && !resolved_exe_path.is_empty() {
+            let ok = open_file_in_explorer(self.hwnd.get(), &resolved_exe_path);
+            let msg = match (ok, lang) {
+                (true, Lang::Pl) => format!("✓ Otwarto lokalizację w Eksploratorze: {}", resolved_exe_path),
+                (true, Lang::En) => format!("✓ Opened file location in Explorer: {}", resolved_exe_path),
+                (false, Lang::Pl) => format!("✕ Nie udało się otworzyć Eksploratora dla: {}", resolved_exe_path),
+                (false, Lang::En) => format!("✕ Failed to open Explorer for: {}", resolved_exe_path),
+            };
+            self.set_inspector_feedback(&msg);
+        } else if cmd == CMD_COPY_SHA256 && !resolved_exe_path.is_empty() {
+            match sha256_file_hex(&resolved_exe_path) {
+                Ok(hash) => {
+                    let _ = copy_text_to_clipboard(self.hwnd.get(), &hash);
+                    let msg = match lang {
+                        Lang::Pl => format!("✓ Skopiowano SHA-256 ({}): {}", resolved_exe_path, hash),
+                        Lang::En => format!("✓ Copied SHA-256 ({}): {}", resolved_exe_path, hash),
+                    };
+                    self.set_inspector_feedback(&msg);
+                }
+                Err(err) => {
+                    let msg = match lang {
+                        Lang::Pl => format!("✕ Błąd obliczania SHA-256 ({}): {}", resolved_exe_path, err),
+                        Lang::En => format!("✕ SHA-256 error ({}): {}", resolved_exe_path, err),
+                    };
+                    self.set_inspector_feedback(&msg);
+                }
+            }
+        } else if cmd == CMD_AUDIT_REFRESH {
+            self.refresh_audit_now(true);
         } else if cmd == CMD_UNPIN_ROW {
             self.unpin_and_resume(false);
         } else if cmd == CMD_DEBLOAT_TOGGLE {
@@ -5108,6 +6096,28 @@ impl GuiState {
             self.confirm_and_disable_all_privacy_marketing();
         } else if cmd == CMD_DEBLOAT_REFRESH {
             self.refresh_debloat_now(true);
+        }
+    }
+
+    unsafe fn refresh_audit_now(&self, announce: bool) {
+        if !self.preview_mode {
+            crate::audit::refresh_audit_entries(&self.ctx);
+            self.audit_loaded.set(true);
+        }
+        self.refresh_ui(true);
+        if announce {
+            let count = self
+                .ctx
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .audit_entries
+                .len();
+            let msg = match self.lang.get() {
+                Lang::Pl => format!("✓ Odświeżono audyt bezpieczeństwa ({} pozycji).", count),
+                Lang::En => format!("✓ Refreshed security audit ({} entries).", count),
+            };
+            self.set_inspector_feedback(&msg);
         }
     }
 
@@ -5317,8 +6327,9 @@ impl GuiState {
 
     unsafe fn show_empty_area_context_menu(&self, screen_x: i32, screen_y: i32) {
         let is_debloat = self.active_tab.get() == ViewTab::Debloat;
+        let is_audit = self.active_tab.get() == ViewTab::Audit;
         let is_pinned = self.table_meta.borrow().pinned.is_some();
-        if !is_debloat && !is_pinned {
+        if !is_debloat && !is_audit && !is_pinned {
             return;
         }
         let hmenu = CreatePopupMenu();
@@ -5339,9 +6350,15 @@ impl GuiState {
                 Lang::En => "Refresh status",
             });
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_DEBLOAT_REFRESH, refresh_lbl.as_ptr());
+        } else if is_audit {
+            let audit_ref_lbl = to_wide(match lang {
+                Lang::Pl => "Odśwież audyt",
+                Lang::En => "Refresh audit",
+            });
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_AUDIT_REFRESH, audit_ref_lbl.as_ptr());
         }
         if is_pinned {
-            if is_debloat {
+            if is_debloat || is_audit {
                 let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
             }
             let unpin_lbl = to_wide(match lang {
@@ -5365,6 +6382,8 @@ impl GuiState {
             self.confirm_and_disable_all_privacy_marketing();
         } else if cmd == CMD_DEBLOAT_REFRESH {
             self.refresh_debloat_now(true);
+        } else if cmd == CMD_AUDIT_REFRESH {
+            self.refresh_audit_now(true);
         }
     }
 
@@ -5500,6 +6519,18 @@ impl GuiState {
                                     }
                                     (ViewTab::Processes, Lang::En) => {
                                         "Collecting active processes snapshot..."
+                                    }
+                                    (ViewTab::Network, Lang::Pl) => {
+                                        "Brak połączeń sieciowych spełniających bieżący filtr."
+                                    }
+                                    (ViewTab::Network, Lang::En) => {
+                                        "No network connections matching the active filter."
+                                    }
+                                    (ViewTab::Audit, Lang::Pl) => {
+                                        "Brak pozycji audytu spełniających bieżący filtr (PPM → Odśwież audyt)."
+                                    }
+                                    (ViewTab::Audit, Lang::En) => {
+                                        "No audit entries matching the active filter (right-click → Refresh audit)."
                                     }
                                     (ViewTab::Debloat, Lang::Pl) => {
                                         "Wczytywanie statusu usług Windows (Debloat)..."
@@ -5919,7 +6950,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_GETMINMAXINFO => {
             if l_param != 0 {
                 let mmi = &mut *(l_param as *mut MINMAXINFO);
-                mmi.pt_min_track_size.x = state.scale(980);
+                mmi.pt_min_track_size.x = state.scale(960);
                 mmi.pt_min_track_size.y = state.scale(540);
             }
             0
@@ -6118,12 +7149,15 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             hwnd_btn_pause: Cell::new(null_mut()),
             hwnd_btn_save: Cell::new(null_mut()),
             hwnd_btn_whitelist: Cell::new(null_mut()),
+            hwnd_btn_filter: Cell::new(null_mut()),
             hwnd_btn_unpin: Cell::new(null_mut()),
             hwnd_chk_idle: Cell::new(null_mut()),
             hwnd_chk_moves: Cell::new(null_mut()),
             hwnd_tab_inputs: Cell::new(null_mut()),
             hwnd_tab_spikes: Cell::new(null_mut()),
             hwnd_tab_procs: Cell::new(null_mut()),
+            hwnd_tab_network: Cell::new(null_mut()),
+            hwnd_tab_audit: Cell::new(null_mut()),
             hwnd_tab_debloat: Cell::new(null_mut()),
             hwnd_btn_lang_pl: Cell::new(null_mut()),
             hwnd_btn_lang_en: Cell::new(null_mut()),
@@ -6132,6 +7166,10 @@ pub fn run_gui_with_options(ctx: Arc<SharedContext>, opts: GuiOptions) -> Result
             orig_list_wndproc: Cell::new(0),
             hwnd_inspector: Cell::new(null_mut()),
             active_tab: Cell::new(opts.initial_tab),
+            inputs_filter: Cell::new(InputsFilter::All),
+            network_filter: Cell::new(NetworkFilter::All),
+            audit_filter: Cell::new(AuditFilter::All),
+            audit_loaded: Cell::new(false),
             lang: Cell::new(opts.initial_lang),
             initial_select_row: Cell::new(opts.initial_select_row),
             suppress_itemchanged: Cell::new(false),
@@ -6687,5 +7725,76 @@ mod tests {
             frozen_rows[1].copy_fields[1],
             ("Nazwa procesu".to_string(), "pinned_target.exe".to_string())
         );
+    }
+
+    #[test]
+    fn test_v060_network_audit_tabs_and_filters() {
+        for (tab, expected_cols) in [(ViewTab::Network, 6usize), (ViewTab::Audit, 5usize)] {
+            for lang in [Lang::Pl, Lang::En] {
+                let cols = tab_columns(tab, lang);
+                assert_eq!(cols.len(), expected_cols);
+                let mins: Vec<i32> = cols.iter().map(|c| c.min_px).collect();
+                let weights: Vec<i32> = cols.iter().map(|c| c.weight).collect();
+                assert!(mins.iter().sum::<i32>() <= 940);
+                let fitted = fit_column_widths(940, &mins, &weights);
+                assert_eq!(fitted.iter().sum::<i32>(), 940);
+            }
+        }
+
+        let conn = NetConnEntry {
+            id: 42,
+            protocol: "TCP".to_string(),
+            direction: NetDirection::Inbound,
+            zone: NetZone::External,
+            alert: NetAlertLevel::High,
+            alert_reason_pl: "Przychodz\u{105}ce po\u{142}\u{105}czenie na otwarty port!".to_string(),
+            alert_reason_en: "Inbound connection to local listening port!".to_string(),
+            pid: 4120,
+            process_name: "demo_agent.exe".to_string(),
+            exe_path: r"C:\Program Files\DemoAgent\demo_agent.exe".to_string(),
+            local_addr: "0.0.0.0:4444".to_string(),
+            remote_addr: "198.51.100.24:51234".to_string(),
+            state_str: "ESTABLISHED".to_string(),
+            first_seen_ms: 1000,
+            idle_secs_when_opened: 90,
+            is_unsigned: true,
+        };
+        let net_row = GuiState::prepare_network_row(&conn, false, Lang::Pl);
+        assert_eq!(net_row.cells.len(), 6);
+        assert_eq!(net_row.highlight, RowHighlight::NetHigh);
+        assert!(net_row.cells[0].contains("PRZYCHODZ\u{104}CE"));
+        assert!(net_row.cells[1].contains("[NIEPODPISANY]"));
+        assert_eq!(net_row.raw_exe_path, r"C:\Program Files\DemoAgent\demo_agent.exe");
+        assert_eq!(net_row.whitelist_key, "demo_agent.exe");
+
+        let net_wl_row = GuiState::prepare_network_row(&conn, true, Lang::En);
+        assert_eq!(net_wl_row.highlight, RowHighlight::ProcessWhitelisted);
+        assert!(net_wl_row.cells[1].contains("[whitelisted]"));
+
+        assert!(NetworkFilter::AlertsOnly.matches(&conn));
+        assert!(NetworkFilter::InboundOnly.matches(&conn));
+        assert!(NetworkFilter::ExternalOnly.matches(&conn));
+        assert!(!NetworkFilter::ListeningOnly.matches(&conn));
+        assert_eq!(NetworkFilter::All.next(), NetworkFilter::AlertsOnly);
+
+        let audit = AuditEntry {
+            kind: AuditKind::UnsignedProcess,
+            name: "helper.exe".to_string(),
+            detail: "PID 5100".to_string(),
+            exe_path: r"C:\ProgramData\Helper\helper.exe".to_string(),
+            command_line: r"C:\ProgramData\Helper\helper.exe --bg".to_string(),
+            signature: SignatureStatus::NotSigned,
+            signer: String::new(),
+        };
+        let audit_row = GuiState::prepare_audit_row(&audit, Lang::En);
+        assert_eq!(audit_row.cells.len(), 5);
+        assert_eq!(audit_row.highlight, RowHighlight::AuditUnsigned);
+        assert_eq!(audit_row.cells[0], "Unsigned");
+        assert_eq!(audit_row.cells[2], "NotSigned");
+        assert_eq!(audit_row.raw_exe_path, r"C:\ProgramData\Helper\helper.exe");
+        assert!(AuditFilter::UnsignedOnly.matches(&audit));
+        assert!(!AuditFilter::StartupOnly.matches(&audit));
+        assert_eq!(AuditFilter::StartupOnly.next(), AuditFilter::All);
+        assert_eq!(InputsFilter::BottomEdge.next(), InputsFilter::All);
     }
 }

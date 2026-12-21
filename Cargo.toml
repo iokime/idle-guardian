@@ -1,8 +1,8 @@
 [package]
 name = "idle-guardian"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
-description = "Idle Guardian — ultra-lightweight Windows diagnostic monitor for idle Ghost Touch vs SendInput vs HID mouse clicks, CPU/Disk/Network resource spikes, and telemetry service debloat with zero keyboard logging"
+description = "Idle Guardian — ultra-lightweight Windows diagnostic monitor for Ghost Touch vs SendInput clicks, idle CPU/Disk/Network spikes, outbound/inbound network alerts, unsigned/startup security audit, and reversible Windows debloat with zero keyboard logging"
 
 [[bin]]
 name = "idle-guardian"

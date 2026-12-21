@@ -1,9 +1,10 @@
 use std::sync::atomic::Ordering;
 
 use crate::types::{
-    format_bytes_per_sec, get_tick_ms, DebloatKind, DebloatServiceEntry, InputEventKind,
-    InputOrigin, Lang, MouseInputEvent, ProcessSnap, ServiceRunState, ServiceStartMode,
-    SharedContext, SpikeEvent, SpikeKind,
+    format_bytes_per_sec, get_tick_ms, AuditEntry, AuditKind, DebloatKind, DebloatServiceEntry,
+    InputEventKind, InputOrigin, Lang, MouseInputEvent, NetAlertLevel, NetConnEntry, NetDirection,
+    NetZone, ProcessSnap, ServiceRunState, ServiceStartMode, SharedContext, SignatureStatus,
+    SpikeEvent, SpikeKind,
 };
 
 const MB: u64 = 1024 * 1024;
@@ -23,6 +24,9 @@ pub fn populate_preview_context(ctx: &SharedContext) {
     st.inputs.clear();
     st.spikes.clear();
     st.top_processes.clear();
+    st.net_connections.clear();
+    st.net_alerts_count = 0;
+    st.audit_entries.clear();
     st.debloat_services.clear();
     st.touch_clicks_count = 0;
     st.injected_clicks_count = 0;
@@ -412,6 +416,187 @@ pub fn populate_preview_context(ctx: &SharedContext) {
         }
     };
 
+    // 4b. Network connections & alerts (generic/synthetic demo scenarios)
+    st.net_connections = vec![
+        NetConnEntry {
+            id: ctx.next_event_id(),
+            protocol: "TCP".to_string(),
+            direction: NetDirection::Inbound,
+            zone: NetZone::Lan,
+            alert: NetAlertLevel::High,
+            alert_reason_pl: "Przychodzące połączenie na otwarty port!".to_string(),
+            alert_reason_en: "Inbound connection to local listening port!".to_string(),
+            pid: 6420,
+            process_name: "RemoteControlAgent.exe".to_string(),
+            exe_path: r"C:\ProgramData\RemoteSupport\RemoteControlAgent.exe".to_string(),
+            local_addr: "192.168.1.45:5985".to_string(),
+            remote_addr: "192.168.1.112:52418".to_string(),
+            state_str: "ESTABLISHED".to_string(),
+            first_seen_ms: now_ms.saturating_sub(12_000),
+            idle_secs_when_opened: 172,
+            is_unsigned: true,
+        },
+        NetConnEntry {
+            id: ctx.next_event_id(),
+            protocol: "TCP".to_string(),
+            direction: NetDirection::Outbound,
+            zone: NetZone::External,
+            alert: NetAlertLevel::Warning,
+            alert_reason_pl: "Połączenie zewn. otwarte w bezczynności (164s idle) • Niepodpisany .exe".to_string(),
+            alert_reason_en: "External connection opened during idle (164s idle) • Unsigned .exe".to_string(),
+            pid: 4812,
+            process_name: "UpdaterService.exe".to_string(),
+            exe_path: r"C:\Program Files\Common Files\Updater\UpdaterService.exe".to_string(),
+            local_addr: "192.168.1.45:54190".to_string(),
+            remote_addr: "203.0.113.42:443".to_string(),
+            state_str: "ESTABLISHED".to_string(),
+            first_seen_ms: now_ms.saturating_sub(20_000),
+            idle_secs_when_opened: 164,
+            is_unsigned: true,
+        },
+        NetConnEntry {
+            id: ctx.next_event_id(),
+            protocol: "TCP".to_string(),
+            direction: NetDirection::Listening,
+            zone: NetZone::AnyInterface,
+            alert: NetAlertLevel::Warning,
+            alert_reason_pl: "Niepodpisany proces nasłuchuje na wszystkich interfejsach (0.0.0.0)".to_string(),
+            alert_reason_en: "Unsigned process listening on all interfaces (0.0.0.0)".to_string(),
+            pid: 6420,
+            process_name: "RemoteControlAgent.exe".to_string(),
+            exe_path: r"C:\ProgramData\RemoteSupport\RemoteControlAgent.exe".to_string(),
+            local_addr: "0.0.0.0:5985".to_string(),
+            remote_addr: "*:*".to_string(),
+            state_str: "LISTEN".to_string(),
+            first_seen_ms: now_ms.saturating_sub(600_000),
+            idle_secs_when_opened: 0,
+            is_unsigned: true,
+        },
+        NetConnEntry {
+            id: ctx.next_event_id(),
+            protocol: "UDP".to_string(),
+            direction: NetDirection::Listening,
+            zone: NetZone::AnyInterface,
+            alert: NetAlertLevel::Info,
+            alert_reason_pl: "Proces spoza System32 nasłuchuje na 0.0.0.0".to_string(),
+            alert_reason_en: "Non-System32 process listening on 0.0.0.0".to_string(),
+            pid: 5540,
+            process_name: "CloudSyncAgent.exe".to_string(),
+            exe_path: r"C:\Program Files\CloudSync\CloudSyncAgent.exe".to_string(),
+            local_addr: "0.0.0.0:21027".to_string(),
+            remote_addr: "*:*".to_string(),
+            state_str: "UDP".to_string(),
+            first_seen_ms: now_ms.saturating_sub(600_000),
+            idle_secs_when_opened: 0,
+            is_unsigned: false,
+        },
+        NetConnEntry {
+            id: ctx.next_event_id(),
+            protocol: "TCP".to_string(),
+            direction: NetDirection::Outbound,
+            zone: NetZone::External,
+            alert: NetAlertLevel::None,
+            alert_reason_pl: String::new(),
+            alert_reason_en: String::new(),
+            pid: 5540,
+            process_name: "CloudSyncAgent.exe".to_string(),
+            exe_path: r"C:\Program Files\CloudSync\CloudSyncAgent.exe".to_string(),
+            local_addr: "192.168.1.45:53902".to_string(),
+            remote_addr: "198.51.100.75:443".to_string(),
+            state_str: "ESTABLISHED".to_string(),
+            first_seen_ms: now_ms.saturating_sub(420_000),
+            idle_secs_when_opened: 0,
+            is_unsigned: false,
+        },
+        NetConnEntry {
+            id: ctx.next_event_id(),
+            protocol: "TCP".to_string(),
+            direction: NetDirection::Outbound,
+            zone: NetZone::External,
+            alert: NetAlertLevel::None,
+            alert_reason_pl: String::new(),
+            alert_reason_en: String::new(),
+            pid: 1180,
+            process_name: "svchost.exe".to_string(),
+            exe_path: r"C:\Windows\System32\svchost.exe".to_string(),
+            local_addr: "192.168.1.45:53114".to_string(),
+            remote_addr: "198.51.100.12:443".to_string(),
+            state_str: "ESTABLISHED".to_string(),
+            first_seen_ms: now_ms.saturating_sub(580_000),
+            idle_secs_when_opened: 0,
+            is_unsigned: false,
+        },
+    ];
+    st.net_alerts_count = st
+        .net_connections
+        .iter()
+        .filter(|c| c.alert >= NetAlertLevel::Warning)
+        .count();
+
+    // 4c. Security & Persistence Audit (Unsigned processes, 3rd-party services, Startup entries)
+    st.audit_entries = vec![
+        AuditEntry {
+            kind: AuditKind::UnsignedProcess,
+            name: "RemoteControlAgent.exe".to_string(),
+            detail: "PID 6420".to_string(),
+            exe_path: r"C:\ProgramData\RemoteSupport\RemoteControlAgent.exe".to_string(),
+            command_line: r#""C:\ProgramData\RemoteSupport\RemoteControlAgent.exe" --daemon"#.to_string(),
+            signature: SignatureStatus::NotSigned,
+            signer: String::new(),
+        },
+        AuditEntry {
+            kind: AuditKind::UnsignedProcess,
+            name: "OverlayHelper.exe".to_string(),
+            detail: "PID 6190".to_string(),
+            exe_path: r"C:\Program Files\DisplayUtility\OverlayHelper.exe".to_string(),
+            command_line: r#""C:\Program Files\DisplayUtility\OverlayHelper.exe" --tray"#.to_string(),
+            signature: SignatureStatus::Untrusted,
+            signer: "Self-Signed Test Certificate".to_string(),
+        },
+        AuditEntry {
+            kind: AuditKind::ThirdPartyService,
+            name: "UpdaterService".to_string(),
+            detail: pick(
+                "Usługa: UpdaterSvc (Uruchomiona / Auto)",
+                "Service: UpdaterSvc (Running / Auto)",
+            ),
+            exe_path: r"C:\Program Files\Common Files\Updater\UpdaterService.exe".to_string(),
+            command_line: r#""C:\Program Files\Common Files\Updater\UpdaterService.exe" /service"#.to_string(),
+            signature: SignatureStatus::NotSigned,
+            signer: String::new(),
+        },
+        AuditEntry {
+            kind: AuditKind::ThirdPartyService,
+            name: "CloudSyncSvc".to_string(),
+            detail: pick(
+                "Usługa: CloudSyncSvc (Uruchomiona / Auto)",
+                "Service: CloudSyncSvc (Running / Auto)",
+            ),
+            exe_path: r"C:\Program Files\CloudSync\CloudSyncAgent.exe".to_string(),
+            command_line: r#""C:\Program Files\CloudSync\CloudSyncAgent.exe" --service"#.to_string(),
+            signature: SignatureStatus::Valid,
+            signer: "CloudSync Vendor Authority".to_string(),
+        },
+        AuditEntry {
+            kind: AuditKind::StartupEntry,
+            name: "DisplayOverlayHelper".to_string(),
+            detail: r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            exe_path: r"C:\Program Files\DisplayUtility\OverlayHelper.exe".to_string(),
+            command_line: r#""C:\Program Files\DisplayUtility\OverlayHelper.exe" --minimized"#.to_string(),
+            signature: SignatureStatus::Untrusted,
+            signer: "Self-Signed Test Certificate".to_string(),
+        },
+        AuditEntry {
+            kind: AuditKind::StartupEntry,
+            name: "RemoteSupportTray".to_string(),
+            detail: r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run".to_string(),
+            exe_path: r"C:\ProgramData\RemoteSupport\RemoteControlAgent.exe".to_string(),
+            command_line: r#""C:\ProgramData\RemoteSupport\RemoteControlAgent.exe" --autostart"#.to_string(),
+            signature: SignatureStatus::NotSigned,
+            signer: String::new(),
+        },
+    ];
+
     // 5. Debloat Windows services & Registry privacy/marketing sample entries
     st.debloat_services = vec![
         DebloatServiceEntry {
@@ -567,6 +752,9 @@ mod tests {
         assert_eq!(st.inputs.len(), 7);
         assert_eq!(st.spikes.len(), 5);
         assert_eq!(st.top_processes.len(), 8);
+        assert_eq!(st.net_connections.len(), 6);
+        assert_eq!(st.net_alerts_count, 3);
+        assert_eq!(st.audit_entries.len(), 6);
         assert_eq!(st.debloat_services.len(), 8);
         assert_eq!(st.debloat_services[0].service_name, "DiagTrack");
         assert_eq!(st.debloat_services[0].kind, DebloatKind::Service);

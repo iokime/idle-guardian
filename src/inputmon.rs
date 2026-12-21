@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut, read_unaligned};
@@ -926,13 +926,21 @@ fn run_enrichment_worker(
             )
         };
 
-        let (recent_cpu_snapshot, whitelist_snapshot) = {
+        let (recent_cpu_snapshot, recent_net_snapshot, whitelist_snapshot) = {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.recent_cpu_active.clone(), st.whitelist.clone())
+            (
+                st.recent_cpu_active.clone(),
+                st.recent_net_activity.clone(),
+                st.whitelist.clone(),
+            )
         };
 
-        let suspect_summary =
-            summarize_suspect_processes(&recent_cpu_snapshot, raw.tick_ms, &whitelist_snapshot);
+        let suspect_summary = summarize_suspect_processes(
+            &recent_cpu_snapshot,
+            &recent_net_snapshot,
+            raw.tick_ms,
+            &whitelist_snapshot,
+        );
 
         let origin = classify_origin(
             raw.flags,
@@ -945,6 +953,7 @@ fn run_enrichment_worker(
             fallback_pen.as_deref(),
             fallback_mouse.as_deref(),
             &recent_cpu_snapshot,
+            &recent_net_snapshot,
             &whitelist_snapshot,
         );
 
@@ -1064,14 +1073,105 @@ fn is_recent_cpu_whitelisted(whitelist: &BTreeSet<String>, p: &RecentCpuActive) 
     is_process_whitelisted(whitelist, &p.name) || is_process_whitelisted(whitelist, &p.exe_path)
 }
 
+fn is_token_boundary_char(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\\' | b'/' | b'"' | b'\'' | b'[' | b']' | b'(' | b')' | b':' | b'|'
+            | b',' | b';'
+    )
+}
+
+fn is_net_summary_whitelisted(summary: &str, whitelist: &BTreeSet<String>) -> bool {
+    if whitelist.is_empty() || summary.trim().is_empty() {
+        return false;
+    }
+    if is_process_whitelisted(whitelist, summary) {
+        return true;
+    }
+    let lower = summary.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for wl_key in whitelist {
+        if wl_key.is_empty() {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(wl_key.as_str()) {
+            let start = search_from + rel;
+            let end = start + wl_key.len();
+            let prev_ok = start == 0 || is_token_boundary_char(bytes[start - 1]);
+            let next_ok = end == bytes.len() || is_token_boundary_char(bytes[end]);
+            if prev_ok && next_ok {
+                return true;
+            }
+            search_from = end;
+        }
+    }
+    false
+}
+
+fn correlate_recent_net_activity(
+    recent_net: &VecDeque<(u64, String, String)>,
+    event_tick_ms: u64,
+    whitelist: &BTreeSet<String>,
+) -> Option<String> {
+    let mut candidates: Vec<(u64, &str)> = recent_net
+        .iter()
+        .filter_map(|(net_ms, sum_pl, sum_en)| {
+            let diff = net_ms.abs_diff(event_tick_ms);
+            if diff > 2000 {
+                return None;
+            }
+            if is_net_summary_whitelisted(sum_pl, whitelist)
+                || is_net_summary_whitelisted(sum_en, whitelist)
+            {
+                return None;
+            }
+            let chosen = if !sum_pl.trim().is_empty() {
+                sum_pl.trim()
+            } else {
+                sum_en.trim()
+            };
+            if chosen.is_empty() {
+                None
+            } else {
+                Some((diff, chosen))
+            }
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    candidates.sort_by_key(|(diff, _)| *diff);
+
+    let mut unique: Vec<&str> = Vec::with_capacity(2);
+    for (_, text) in candidates {
+        if !unique.contains(&text) {
+            unique.push(text);
+            if unique.len() >= 2 {
+                break;
+            }
+        }
+    }
+
+    if unique.is_empty() {
+        None
+    } else {
+        Some(unique.join("; "))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SuspectSummary {
     formatted: String,
     non_whitelisted_count: usize,
+    has_correlated_net: bool,
 }
 
 fn summarize_suspect_processes(
     recent_cpu: &[RecentCpuActive],
+    recent_net: &VecDeque<(u64, String, String)>,
     event_tick_ms: u64,
     whitelist: &BTreeSet<String>,
 ) -> SuspectSummary {
@@ -1079,41 +1179,61 @@ fn summarize_suspect_processes(
         .iter()
         .filter(|p| {
             p.pid != 0
-                && p.last_active_tick_ms.abs_diff(event_tick_ms) <= 1000
+                && p.last_active_tick_ms.abs_diff(event_tick_ms) <= 400
                 && !is_recent_cpu_whitelisted(whitelist, p)
         })
         .collect();
 
     matches.sort_by(|a, b| {
-        b.cpu_pct_instant
-            .partial_cmp(&a.cpu_pct_instant)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.is_unsigned
+            .cmp(&a.is_unsigned)
+            .then_with(|| b.is_non_system.cmp(&a.is_non_system))
+            .then_with(|| {
+                b.cpu_pct_instant
+                    .partial_cmp(&a.cpu_pct_instant)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     });
 
     let non_whitelisted_count = matches.len();
-    let formatted = if matches.is_empty() {
+    let cpu_part = if matches.is_empty() {
         "brak widocznego procesu user-mode".to_string()
     } else {
         matches
             .into_iter()
-            .take(3)
-            .map(|p| format!("{} {} ({:.1}%)", p.pid, p.name, p.cpu_pct_instant))
+            .take(4)
+            .map(|p| {
+                if p.is_unsigned {
+                    format!("{} {} [NIEPODPISANY] ({:.1}%)", p.pid, p.name, p.cpu_pct_instant)
+                } else {
+                    format!("{} {} ({:.1}%)", p.pid, p.name, p.cpu_pct_instant)
+                }
+            })
             .collect::<Vec<String>>()
             .join(", ")
+    };
+
+    let net_note = correlate_recent_net_activity(recent_net, event_tick_ms, whitelist);
+    let has_correlated_net = net_note.is_some();
+    let formatted = match net_note {
+        Some(net_summary) => format!("{} | Sieć ±2s: {}", cpu_part, net_summary),
+        None => cpu_part,
     };
 
     SuspectSummary {
         formatted,
         non_whitelisted_count,
+        has_correlated_net,
     }
 }
 
 fn format_suspect_processes(
     recent_cpu: &[RecentCpuActive],
+    recent_net: &VecDeque<(u64, String, String)>,
     event_tick_ms: u64,
     whitelist: &BTreeSet<String>,
 ) -> String {
-    summarize_suspect_processes(recent_cpu, event_tick_ms, whitelist).formatted
+    summarize_suspect_processes(recent_cpu, recent_net, event_tick_ms, whitelist).formatted
 }
 
 fn should_suppress_injected_event(
@@ -1126,6 +1246,7 @@ fn should_suppress_injected_event(
         return false;
     }
     suspect_summary.non_whitelisted_count == 0
+        && !suspect_summary.has_correlated_net
         && is_process_whitelisted(whitelist, target_process)
 }
 
@@ -1141,12 +1262,18 @@ fn classify_origin(
     fallback_pen_name: Option<&str>,
     fallback_mouse_name: Option<&str>,
     recent_cpu_active: &[RecentCpuActive],
+    recent_net_activity: &VecDeque<(u64, String, String)>,
     whitelist: &BTreeSet<String>,
 ) -> InputOrigin {
     // a) Check LLMHF_INJECTED (0x01) or LLMHF_LOWER_IL_INJECTED (0x02)
     if (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0 {
         let lower_il = (flags & LLMHF_LOWER_IL_INJECTED) != 0;
-        let suspect_processes = format_suspect_processes(recent_cpu_active, event_tick_ms, whitelist);
+        let suspect_processes = format_suspect_processes(
+            recent_cpu_active,
+            recent_net_activity,
+            event_tick_ms,
+            whitelist,
+        );
         return InputOrigin::SoftwareInjected {
             lower_il,
             suspect_processes,
@@ -1207,8 +1334,12 @@ fn classify_origin(
 
     if let Some(raw) = recent_any_raw.filter(|r| r.tick_ms.abs_diff(event_tick_ms) <= 150) {
         if raw.h_device == 0 {
-            let suspect_processes =
-                format_suspect_processes(recent_cpu_active, event_tick_ms, whitelist);
+            let suspect_processes = format_suspect_processes(
+                recent_cpu_active,
+                recent_net_activity,
+                event_tick_ms,
+                whitelist,
+            );
             return InputOrigin::SoftwareInjected {
                 lower_il: false,
                 suspect_processes,
@@ -1458,6 +1589,7 @@ mod tests {
     #[test]
     fn test_classify_mi_wp_signature_touch_vs_pen() {
         let empty_wl = BTreeSet::new();
+        let empty_net = VecDeque::new();
         let touch_snap = RawInputSnapshot {
             tick_ms: 9900,
             h_device: 0x1234,
@@ -1479,6 +1611,7 @@ mod tests {
             None,
             Some("HID#Mouse"),
             &[],
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1502,6 +1635,7 @@ mod tests {
             None,
             None,
             &[],
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1524,6 +1658,7 @@ mod tests {
             Some("HID#VID_056A&PID_508E"),
             None,
             &[],
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1537,13 +1672,16 @@ mod tests {
     #[test]
     fn test_classify_llmhf_injected_and_suspects() {
         let empty_wl = BTreeSet::new();
+        let empty_net = VecDeque::new();
         let recent_cpu = vec![
             RecentCpuActive {
                 pid: 4100,
                 name: "helper_svc.exe".to_string(),
                 exe_path: r"C:\ProgramData\helper_svc.exe".to_string(),
-                last_active_tick_ms: 49_500,
+                last_active_tick_ms: 49_720,
                 cpu_pct_instant: 12.4,
+                is_unsigned: false,
+                is_non_system: true,
             },
             RecentCpuActive {
                 pid: 8820,
@@ -1551,13 +1689,17 @@ mod tests {
                 exe_path: r"C:\Temp\tray_clicker.exe".to_string(),
                 last_active_tick_ms: 49_920,
                 cpu_pct_instant: 24.8,
+                is_unsigned: false,
+                is_non_system: true,
             },
             RecentCpuActive {
                 pid: 1900,
                 name: "stale_app.exe".to_string(),
                 exe_path: r"C:\Temp\stale_app.exe".to_string(),
-                last_active_tick_ms: 45_000, // >1000ms older than event_tick_ms=50_000
+                last_active_tick_ms: 49_450, // >400ms older than event_tick_ms=50_000
                 cpu_pct_instant: 80.0,
+                is_unsigned: true,
+                is_non_system: true,
             },
         ];
 
@@ -1573,6 +1715,7 @@ mod tests {
             None,
             None,
             &recent_cpu,
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1584,7 +1727,7 @@ mod tests {
             }
         );
 
-        // Lower IL injected with no user-mode CPU process active in last 1000ms
+        // Lower IL injected with no user-mode CPU process active in last 400ms
         let lower_il_empty = classify_origin(
             LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
             0,
@@ -1596,6 +1739,7 @@ mod tests {
             None,
             None,
             &recent_cpu,
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1608,14 +1752,125 @@ mod tests {
     }
 
     #[test]
+    fn test_v060_unsigned_nonsystem_priority_top4_and_net_correlation() {
+        let empty_wl = BTreeSet::new();
+        let recent_cpu = vec![
+            // High-CPU System32 service (signed, system -> lowest priority bucket)
+            RecentCpuActive {
+                pid: 1120,
+                name: "svchost.exe".to_string(),
+                exe_path: r"C:\Windows\System32\svchost.exe".to_string(),
+                last_active_tick_ms: 100_050,
+                cpu_pct_instant: 42.0,
+                is_unsigned: false,
+                is_non_system: false,
+            },
+            // Medium-CPU signed non-system browser
+            RecentCpuActive {
+                pid: 3340,
+                name: "browser.exe".to_string(),
+                exe_path: r"C:\Program Files\Browser\browser.exe".to_string(),
+                last_active_tick_ms: 99_880,
+                cpu_pct_instant: 18.5,
+                is_unsigned: false,
+                is_non_system: true,
+            },
+            // Lower-CPU signed non-system helper
+            RecentCpuActive {
+                pid: 4410,
+                name: "overlay_app.exe".to_string(),
+                exe_path: r"C:\Program Files\Overlay\overlay_app.exe".to_string(),
+                last_active_tick_ms: 99_960,
+                cpu_pct_instant: 3.2,
+                is_unsigned: false,
+                is_non_system: true,
+            },
+            // Tiny-CPU UNSIGNED injector (0.4% CPU -> MUST still rank #1 and carry [NIEPODPISANY]!)
+            RecentCpuActive {
+                pid: 9012,
+                name: "macro_agent.exe".to_string(),
+                exe_path: r"C:\Temp\macro_agent.exe".to_string(),
+                last_active_tick_ms: 100_120,
+                cpu_pct_instant: 0.4,
+                is_unsigned: true,
+                is_non_system: true,
+            },
+            // Second system process (5th overall -> dropped past top 4)
+            RecentCpuActive {
+                pid: 980,
+                name: "lsass.exe".to_string(),
+                exe_path: r"C:\Windows\System32\lsass.exe".to_string(),
+                last_active_tick_ms: 99_990,
+                cpu_pct_instant: 5.0,
+                is_unsigned: false,
+                is_non_system: false,
+            },
+        ];
+
+        let mut recent_net = VecDeque::new();
+        // Outside ±2000ms -> ignored
+        recent_net.push_back((
+            95_000,
+            "old_tool.exe -> 198.51.100.10:443".to_string(),
+            "old_tool.exe -> 198.51.100.10:443".to_string(),
+        ));
+        // Whitelisted network event -> ignored when browser.exe is whitelisted
+        recent_net.push_back((
+            99_100,
+            "browser.exe (PID 3340) -> 203.0.113.20:443".to_string(),
+            "browser.exe (PID 3340) -> 203.0.113.20:443".to_string(),
+        ));
+        // Correlated within ±2000ms -> appended!
+        recent_net.push_back((
+            101_400,
+            "PRZYCHODZĄCE macro_agent.exe <- 192.168.1.55:4444".to_string(),
+            "INBOUND macro_agent.exe <- 192.168.1.55:4444".to_string(),
+        ));
+
+        let origin = classify_origin(
+            LLMHF_INJECTED,
+            0,
+            100_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &recent_cpu,
+            &recent_net,
+            &empty_wl,
+        );
+        assert_eq!(
+            origin,
+            InputOrigin::SoftwareInjected {
+                lower_il: false,
+                suspect_processes: "9012 macro_agent.exe [NIEPODPISANY] (0.4%), 3340 browser.exe (18.5%), 4410 overlay_app.exe (3.2%), 1120 svchost.exe (42.0%) | Sieć ±2s: browser.exe (PID 3340) -> 203.0.113.20:443; PRZYCHODZĄCE macro_agent.exe <- 192.168.1.55:4444".to_string(),
+            }
+        );
+
+        // With browser.exe whitelisted, it is excluded from BOTH CPU suspects and ±2s network correlation!
+        let mut wl = BTreeSet::new();
+        wl.insert(normalize_process_key("browser.exe"));
+        let filtered = format_suspect_processes(&recent_cpu, &recent_net, 100_000, &wl);
+        assert_eq!(
+            filtered,
+            "9012 macro_agent.exe [NIEPODPISANY] (0.4%), 4410 overlay_app.exe (3.2%), 1120 svchost.exe (42.0%), 980 lsass.exe (5.0%) | Sieć ±2s: PRZYCHODZĄCE macro_agent.exe <- 192.168.1.55:4444"
+        );
+    }
+
+    #[test]
     fn test_whitelist_excludes_suspects_and_filters_injected_warnings() {
+        let empty_net = VecDeque::new();
         let recent_cpu = vec![
             RecentCpuActive {
                 pid: 4100,
                 name: "helper_svc.exe".to_string(),
                 exe_path: r"C:\ProgramData\helper_svc.exe".to_string(),
-                last_active_tick_ms: 49_500,
+                last_active_tick_ms: 49_750,
                 cpu_pct_instant: 12.4,
+                is_unsigned: false,
+                is_non_system: true,
             },
             RecentCpuActive {
                 pid: 8820,
@@ -1623,6 +1878,8 @@ mod tests {
                 exe_path: r"C:\Temp\tray_clicker.exe".to_string(),
                 last_active_tick_ms: 49_920,
                 cpu_pct_instant: 24.8,
+                is_unsigned: false,
+                is_non_system: true,
             },
         ];
 
@@ -1630,7 +1887,7 @@ mod tests {
         wl.insert(normalize_process_key("TRAY_CLICKER.EXE"));
 
         // Whitelisted tray_clicker.exe is excluded from format_suspect_processes
-        let formatted_partial = format_suspect_processes(&recent_cpu, 50_000, &wl);
+        let formatted_partial = format_suspect_processes(&recent_cpu, &empty_net, 50_000, &wl);
         assert_eq!(formatted_partial, "4100 helper_svc.exe (12.4%)");
 
         let partial_origin = classify_origin(
@@ -1644,6 +1901,7 @@ mod tests {
             None,
             None,
             &recent_cpu,
+            &empty_net,
             &wl,
         );
         assert_eq!(
@@ -1654,7 +1912,7 @@ mod tests {
             }
         );
 
-        let partial_summary = summarize_suspect_processes(&recent_cpu, 50_000, &wl);
+        let partial_summary = summarize_suspect_processes(&recent_cpu, &empty_net, 50_000, &wl);
         // Non-whitelisted suspect helper_svc.exe is still active, so never suppress even on whitelisted target
         assert!(!should_suppress_injected_event(
             &partial_origin,
@@ -1665,7 +1923,7 @@ mod tests {
 
         // Now whitelist both active CPU processes
         wl.insert(normalize_process_key(r"C:\ProgramData\helper_svc.exe"));
-        let all_wl_summary = summarize_suspect_processes(&recent_cpu, 50_000, &wl);
+        let all_wl_summary = summarize_suspect_processes(&recent_cpu, &empty_net, 50_000, &wl);
         assert_eq!(all_wl_summary.non_whitelisted_count, 0);
         assert_eq!(
             all_wl_summary.formatted,
@@ -1709,6 +1967,7 @@ mod tests {
     #[test]
     fn test_classify_raw_input_and_physical_mouse_fallback() {
         let empty_wl = BTreeSet::new();
+        let empty_net = VecDeque::new();
         let digitizer_raw = RawInputSnapshot {
             tick_ms: 19_920,
             h_device: 0x77,
@@ -1730,6 +1989,7 @@ mod tests {
             None,
             Some("HID#Mouse"),
             &[],
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1760,6 +2020,7 @@ mod tests {
             None,
             None,
             &[],
+            &empty_net,
             &empty_wl,
         );
         assert!(matches!(
@@ -1782,6 +2043,7 @@ mod tests {
             None,
             Some("HID#VID_046D&PID_C52B"),
             &[],
+            &empty_net,
             &empty_wl,
         );
         assert_eq!(
@@ -1793,7 +2055,18 @@ mod tests {
 
         // Default Polish fallback name when no mouse HID seen yet
         let origin_default_mouse = classify_origin(
-            0, 0, 40_000, None, None, None, None, None, None, &[], &empty_wl,
+            0,
+            0,
+            40_000,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &empty_net,
+            &empty_wl,
         );
         assert_eq!(
             origin_default_mouse,

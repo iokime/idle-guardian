@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+pub mod audit;
 pub mod debloat;
 pub mod gui;
 pub mod inputmon;
@@ -96,12 +97,15 @@ fn run_self_test(out_file: Option<&str>) -> i32 {
     let inp_handle = inputmon::spawn_inputmon(ctx.clone());
 
     std::thread::sleep(Duration::from_millis(2500));
+    audit::refresh_audit_entries(&ctx);
 
     let (
         sysmon_alive,
         inputmon_alive,
         proc_count,
         recent_cpu_count,
+        net_conns_count,
+        audit_count,
         summary,
         spikes_count,
         inputs_count,
@@ -112,6 +116,8 @@ fn run_self_test(out_file: Option<&str>) -> i32 {
             st.inputmon_alive,
             st.top_processes.len(),
             st.recent_cpu_active.len(),
+            st.net_connections.len(),
+            st.audit_entries.len(),
             st.summary.clone(),
             st.spikes.len(),
             st.inputs.len(),
@@ -138,6 +144,8 @@ fn run_self_test(out_file: Option<&str>) -> i32 {
     let _ = writeln!(out, "inputmon_joined: {}", inp_joined);
     let _ = writeln!(out, "top_processes_count: {}", proc_count);
     let _ = writeln!(out, "recent_cpu_active_count: {}", recent_cpu_count);
+    let _ = writeln!(out, "net_connections_count: {}", net_conns_count);
+    let _ = writeln!(out, "audit_entries_count: {}", audit_count);
     let _ = writeln!(out, "total_cpu_pct: {:.2}", summary.total_cpu_pct);
     let _ = writeln!(out, "total_disk_read_bps: {}", summary.total_disk_read_bps);
     let _ = writeln!(out, "total_disk_write_bps: {}", summary.total_disk_write_bps);
@@ -192,6 +200,10 @@ fn parse_tab(val: &str) -> Option<ViewTab> {
         Some(ViewTab::Spikes)
     } else if val.eq_ignore_ascii_case("processes") || val.eq_ignore_ascii_case("procs") {
         Some(ViewTab::Processes)
+    } else if val.eq_ignore_ascii_case("network") || val.eq_ignore_ascii_case("net") {
+        Some(ViewTab::Network)
+    } else if val.eq_ignore_ascii_case("audit") {
+        Some(ViewTab::Audit)
     } else if val.eq_ignore_ascii_case("debloat") || val.eq_ignore_ascii_case("services") {
         Some(ViewTab::Debloat)
     } else {
@@ -351,5 +363,17 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(parse_gui_options(&args_debloat).initial_tab, ViewTab::Debloat);
+
+        let args_net: Vec<String> = ["idle-guardian.exe", "--tab", "network"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_gui_options(&args_net).initial_tab, ViewTab::Network);
+
+        let args_audit: Vec<String> = ["idle-guardian.exe", "--tab=audit"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(parse_gui_options(&args_audit).initial_tab, ViewTab::Audit);
     }
 }

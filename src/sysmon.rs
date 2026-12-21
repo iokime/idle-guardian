@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use crate::types::{
     format_bytes_per_sec, get_tick_ms, local_timestamp_hms_ms, normalize_process_key,
-    MonitorConfig, ProcessSnap, RecentCpuActive, SharedContext, SpikeEvent, SpikeKind, HISTORY_LEN,
+    MonitorConfig, NetAlertLevel, NetConnEntry, NetDirection, NetZone, ProcessSnap,
+    RecentCpuActive, SharedContext, SignatureStatus, SpikeEvent, SpikeKind, HISTORY_LEN,
 };
 
 const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
@@ -22,6 +23,7 @@ const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
 const UDP_TABLE_OWNER_PID: u32 = 1;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
+const MIB_TCP_STATE_LISTEN: u32 = 2;
 const MIB_TCP_STATE_SYN_SENT: u32 = 3;
 const MIB_TCP_STATE_SYN_RCVD: u32 = 4;
 const MIB_TCP_STATE_ESTAB: u32 = 5;
@@ -38,7 +40,8 @@ const MIB_IF_OPER_STATUS_CONNECTED: u32 = 4;
 const MIB_IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 
 const RECENT_CPU_WINDOW_MS: u64 = 1500;
-const MAX_RECENT_CPU_ENTRIES: usize = 15;
+const MAX_RECENT_CPU_ENTRIES: usize = 24;
+const MAX_RECENT_NET_ACTIVITY: usize = 30;
 const TOP_PROCESSES_LIMIT: usize = 40;
 const SPIKE_COOLDOWN_MS: u64 = 5000;
 const EMA_ALPHA_NORMAL: f64 = 0.25;
@@ -365,6 +368,27 @@ impl PidNetInfo {
 }
 
 #[derive(Clone, Debug)]
+struct RawSocketRow {
+    is_tcp: bool,
+    tcp_state: u32,
+    pid: u32,
+    local_port: u16,
+    remote_port: u16,
+    local_addr: String,
+    remote_addr: String,
+    local_zone: NetZone,
+    remote_zone: NetZone,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConnTrackInfo {
+    id: u64,
+    first_seen_ms: u64,
+    idle_secs_when_opened: u64,
+    opened_during_monitoring: bool,
+}
+
+#[derive(Clone, Debug)]
 struct Proc1sMetric {
     pid: u32,
     key: (u32, i64),
@@ -477,13 +501,10 @@ impl SpikeDetector {
             if !entry.initialized {
                 entry.initialized = true;
                 if is_first_1s {
-                    // Processes already running when monitoring began start at their current level.
                     entry.cpu_ema = p.cpu_pct;
                     entry.disk_ema = disk_total as f64;
                     continue;
                 } else {
-                    // Newly spawned processes during active monitoring start from a 0 baseline
-                    // so immediate first-second CPU/Disk bursts from transient tasks are caught.
                     entry.cpu_ema = 0.0;
                     entry.disk_ema = 0.0;
                 }
@@ -628,8 +649,6 @@ impl SpikeDetector {
         if emit_events && is_net_spike {
             let (ranked, had_any_active_suspect) =
                 rank_network_suspects(procs, net_total, whitelist);
-            // If active network processes were driving the spike and ALL of them are whitelisted,
-            // suppress the network spike warning completely.
             let suppressed_by_whitelist = ranked.is_empty() && had_any_active_suspect;
 
             if !suppressed_by_whitelist {
@@ -776,23 +795,211 @@ fn is_proc_whitelisted(whitelist: &BTreeSet<String>, name: &str, exe_path: &str)
     false
 }
 
+#[inline]
+fn is_non_system_exe(exe_path: &str) -> bool {
+    !exe_path.is_empty() && !exe_path.to_ascii_lowercase().contains(r"\windows\system32\")
+}
+
+#[inline]
+fn is_exe_unsigned_in_cache(
+    sig_cache: &HashMap<String, (SignatureStatus, String)>,
+    exe_path: &str,
+) -> bool {
+    if exe_path.is_empty() {
+        return false;
+    }
+    matches!(
+        sig_cache.get(&exe_path.to_ascii_lowercase()),
+        Some((SignatureStatus::NotSigned | SignatureStatus::Untrusted, _))
+    )
+}
+
 fn build_recent_cpu_list(
     recent_active_map: &HashMap<u32, RecentCpuActive>,
     whitelist: &BTreeSet<String>,
+    sig_cache: &HashMap<String, (SignatureStatus, String)>,
 ) -> Vec<RecentCpuActive> {
     let mut recent_list: Vec<RecentCpuActive> = recent_active_map
         .values()
         .filter(|r| !is_proc_whitelisted(whitelist, &r.name, &r.exe_path))
-        .cloned()
+        .map(|r| {
+            let mut item = r.clone();
+            item.is_non_system = is_non_system_exe(&item.exe_path);
+            item.is_unsigned = is_exe_unsigned_in_cache(sig_cache, &item.exe_path);
+            item
+        })
         .collect();
     recent_list.sort_by(|a, b| {
-        b.cpu_pct_instant
-            .partial_cmp(&a.cpu_pct_instant)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        b.is_unsigned
+            .cmp(&a.is_unsigned)
+            .then_with(|| b.is_non_system.cmp(&a.is_non_system))
+            .then_with(|| {
+                b.cpu_pct_instant
+                    .partial_cmp(&a.cpu_pct_instant)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
             .then_with(|| b.last_active_tick_ms.cmp(&a.last_active_tick_ms))
     });
     recent_list.truncate(MAX_RECENT_CPU_ENTRIES);
     recent_list
+}
+
+#[inline]
+fn classify_ipv4_zone(ip: Ipv4Addr) -> NetZone {
+    if ip.is_unspecified() {
+        NetZone::AnyInterface
+    } else if ip.is_loopback() {
+        NetZone::Localhost
+    } else if ip.is_private() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast() {
+        NetZone::Lan
+    } else {
+        NetZone::External
+    }
+}
+
+#[inline]
+fn classify_ipv6_zone(ip6: Ipv6Addr) -> NetZone {
+    if let Some(v4) = ip6.to_ipv4_mapped() {
+        return classify_ipv4_zone(v4);
+    }
+    if ip6.is_unspecified() {
+        NetZone::AnyInterface
+    } else if ip6.is_loopback() {
+        NetZone::Localhost
+    } else {
+        let seg0 = ip6.segments()[0];
+        let is_ula = (seg0 & 0xFE00) == 0xFC00;
+        let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
+        if is_ula || is_link_local || ip6.is_multicast() {
+            NetZone::Lan
+        } else {
+            NetZone::External
+        }
+    }
+}
+
+#[inline]
+fn tcp_state_label(state: u32) -> &'static str {
+    match state {
+        MIB_TCP_STATE_LISTEN => "LISTEN",
+        MIB_TCP_STATE_SYN_SENT => "SYN_SENT",
+        MIB_TCP_STATE_SYN_RCVD => "SYN_RCVD",
+        MIB_TCP_STATE_ESTAB => "ESTABLISHED",
+        MIB_TCP_STATE_FIN_WAIT1 => "FIN_WAIT1",
+        MIB_TCP_STATE_FIN_WAIT2 => "FIN_WAIT2",
+        MIB_TCP_STATE_CLOSE_WAIT => "CLOSE_WAIT",
+        MIB_TCP_STATE_CLOSING => "CLOSING",
+        MIB_TCP_STATE_LAST_ACK => "LAST_ACK",
+        _ => "TCP",
+    }
+}
+
+#[inline]
+fn classify_tcp_direction_and_zone(
+    tcp_state: u32,
+    pid: u32,
+    local_port: u16,
+    local_zone: NetZone,
+    remote_zone: NetZone,
+    listen_ports: &HashSet<(u32, u16)>,
+) -> (NetDirection, NetZone) {
+    if tcp_state == MIB_TCP_STATE_LISTEN {
+        return (NetDirection::Listening, local_zone);
+    }
+    if matches!(
+        tcp_state,
+        MIB_TCP_STATE_ESTAB | MIB_TCP_STATE_SYN_RCVD | MIB_TCP_STATE_CLOSE_WAIT
+    ) && listen_ports.contains(&(pid, local_port))
+        && remote_zone != NetZone::Localhost
+    {
+        return (NetDirection::Inbound, remote_zone);
+    }
+    (NetDirection::Outbound, remote_zone)
+}
+
+fn evaluate_net_conn_alert(
+    direction: NetDirection,
+    zone: NetZone,
+    pid: u32,
+    is_non_system: bool,
+    is_unsigned: bool,
+    whitelisted: bool,
+    opened_during_monitoring: bool,
+    idle_secs_when_opened: u64,
+    idle_threshold_secs: u64,
+) -> (NetAlertLevel, String, String) {
+    if whitelisted {
+        return (NetAlertLevel::None, String::new(), String::new());
+    }
+
+    if direction == NetDirection::Inbound && matches!(zone, NetZone::External | NetZone::Lan) {
+        return (
+            NetAlertLevel::High,
+            "Przychodzące połączenie na otwarty port!".to_string(),
+            "Inbound connection to local listening port!".to_string(),
+        );
+    }
+
+    if direction == NetDirection::Outbound
+        && zone == NetZone::External
+        && opened_during_monitoring
+        && idle_secs_when_opened >= idle_threshold_secs
+    {
+        if is_unsigned {
+            return (
+                NetAlertLevel::Warning,
+                format!(
+                    "Połączenie zewn. otwarte w bezczynności ({}s idle) • Niepodpisany .exe",
+                    idle_secs_when_opened
+                ),
+                format!(
+                    "External connection opened during idle ({}s idle) • Unsigned .exe",
+                    idle_secs_when_opened
+                ),
+            );
+        }
+        return (
+            NetAlertLevel::Warning,
+            format!(
+                "Połączenie zewn. otwarte w bezczynności ({}s idle)",
+                idle_secs_when_opened
+            ),
+            format!(
+                "External connection opened during idle ({}s idle)",
+                idle_secs_when_opened
+            ),
+        );
+    }
+
+    if is_unsigned && zone == NetZone::External {
+        return (
+            NetAlertLevel::Warning,
+            "Niepodpisany proces utrzymuje połączenie z zewn. IP".to_string(),
+            "Unsigned process connected to external IP".to_string(),
+        );
+    }
+
+    if is_unsigned && direction == NetDirection::Listening && zone == NetZone::AnyInterface {
+        return (
+            NetAlertLevel::Warning,
+            "Niepodpisany proces nasłuchuje na wszystkich interfejsach (0.0.0.0 / ::)".to_string(),
+            "Unsigned process listening on all interfaces (0.0.0.0 / ::)".to_string(),
+        );
+    }
+
+    if direction == NetDirection::Listening
+        && zone == NetZone::AnyInterface
+        && is_non_system
+        && pid != 4
+    {
+        return (
+            NetAlertLevel::Info,
+            "Proces spoza System32 nasłuchuje na 0.0.0.0 / ::".to_string(),
+            "Non-System32 process listening on 0.0.0.0 / ::".to_string(),
+        );
+    }
+
+    (NetAlertLevel::None, String::new(), String::new())
 }
 
 fn rank_network_suspects<'a>(
@@ -1061,7 +1268,6 @@ fn sample_network_octets(
         return (delta_rx, delta_tx);
     }
 
-    // Fallback to GetIfTable if GetIfTable2 is unavailable.
     if fallback_buf.len() < 32 * 1024 {
         fallback_buf.resize(32 * 1024, 0);
     }
@@ -1125,6 +1331,15 @@ fn decode_net_port(raw_dword: u32) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
 }
 
+#[inline]
+fn format_ipv6_endpoint(ip6: Ipv6Addr, port: u16) -> String {
+    if let Some(v4) = ip6.to_ipv4_mapped() {
+        format!("{}:{}", v4, port)
+    } else {
+        format!("[{}]:{}", ip6, port)
+    }
+}
+
 fn fill_iphlp_table<F>(buf: &mut Vec<u8>, mut call: F) -> bool
 where
     F: FnMut(*mut c_void, *mut u32) -> u32,
@@ -1145,15 +1360,20 @@ where
     false
 }
 
-fn collect_pid_network_map(
+fn collect_network_snapshot(
     own_pid: u32,
     net_buf: &mut Vec<u8>,
     prev_ext_set: &mut HashSet<(u32, String)>,
+    out_sockets: &mut Vec<RawSocketRow>,
+    out_listen_ports: &mut HashSet<(u32, u16)>,
 ) -> HashMap<u32, PidNetInfo> {
+    out_sockets.clear();
+    out_listen_ports.clear();
+
     let mut map: HashMap<u32, PidNetInfo> = HashMap::with_capacity(64);
     let mut curr_ext_set: HashSet<(u32, String)> = HashSet::with_capacity(128);
 
-    // 1. IPv4 TCP connections
+    // 1. IPv4 TCP connections (LISTEN + active states)
     if fill_iphlp_table(net_buf, |ptr, sz| unsafe {
         GetExtendedTcpTable(ptr, sz, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
     }) {
@@ -1171,19 +1391,56 @@ fn collect_pid_network_map(
                 continue;
             }
             let st = row.dw_state;
+            let local_ip = Ipv4Addr::from(row.dw_local_addr.to_ne_bytes());
+            let local_port = decode_net_port(row.dw_local_port);
+            let local_zone = classify_ipv4_zone(local_ip);
+
+            if st == MIB_TCP_STATE_LISTEN {
+                out_listen_ports.insert((pid, local_port));
+                out_sockets.push(RawSocketRow {
+                    is_tcp: true,
+                    tcp_state: st,
+                    pid,
+                    local_port,
+                    remote_port: 0,
+                    local_addr: format!("{}:{}", local_ip, local_port),
+                    remote_addr: "*:*".to_string(),
+                    local_zone,
+                    remote_zone: NetZone::AnyInterface,
+                });
+                continue;
+            }
+
             let is_active_state = (MIB_TCP_STATE_SYN_SENT..=MIB_TCP_STATE_LAST_ACK).contains(&st);
             if !is_active_state {
                 continue;
             }
 
+            let remote_ip = Ipv4Addr::from(row.dw_remote_addr.to_ne_bytes());
+            let remote_port = decode_net_port(row.dw_remote_port);
+            let remote_zone = classify_ipv4_zone(remote_ip);
+            let ep = format!("{}:{}", remote_ip, remote_port);
+
+            out_sockets.push(RawSocketRow {
+                is_tcp: true,
+                tcp_state: st,
+                pid,
+                local_port,
+                remote_port,
+                local_addr: format!("{}:{}", local_ip, local_port),
+                remote_addr: ep.clone(),
+                local_zone,
+                remote_zone,
+            });
+
             let info = map.entry(pid).or_default();
             info.total_conns = info.total_conns.saturating_add(1);
 
-            let remote_ip = Ipv4Addr::from(row.dw_remote_addr.to_ne_bytes());
-            let remote_port = decode_net_port(row.dw_remote_port);
             if !remote_ip.is_unspecified() && !remote_ip.is_loopback() && remote_port > 0 {
-                let ep = format!("{}:{}", remote_ip, remote_port);
-                if st == MIB_TCP_STATE_ESTAB || st == MIB_TCP_STATE_SYN_SENT || st == MIB_TCP_STATE_SYN_RCVD {
+                if st == MIB_TCP_STATE_ESTAB
+                    || st == MIB_TCP_STATE_SYN_SENT
+                    || st == MIB_TCP_STATE_SYN_RCVD
+                {
                     info.ext_primary_conns = info.ext_primary_conns.saturating_add(1);
                     let pair = (pid, ep.clone());
                     let is_new = !prev_ext_set.contains(&pair);
@@ -1209,7 +1466,7 @@ fn collect_pid_network_map(
         }
     }
 
-    // 2. IPv6 TCP connections
+    // 2. IPv6 TCP connections (LISTEN + active states)
     if fill_iphlp_table(net_buf, |ptr, sz| unsafe {
         GetExtendedTcpTable(ptr, sz, 0, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
     }) {
@@ -1227,29 +1484,59 @@ fn collect_pid_network_map(
                 continue;
             }
             let st = row.dw_state;
+            let local_ip6 = Ipv6Addr::from(row.uc_local_addr);
+            let local_port = decode_net_port(row.dw_local_port);
+            let local_zone = classify_ipv6_zone(local_ip6);
+
+            if st == MIB_TCP_STATE_LISTEN {
+                out_listen_ports.insert((pid, local_port));
+                out_sockets.push(RawSocketRow {
+                    is_tcp: true,
+                    tcp_state: st,
+                    pid,
+                    local_port,
+                    remote_port: 0,
+                    local_addr: format_ipv6_endpoint(local_ip6, local_port),
+                    remote_addr: "*:*".to_string(),
+                    local_zone,
+                    remote_zone: NetZone::AnyInterface,
+                });
+                continue;
+            }
+
             let is_active_state = (MIB_TCP_STATE_SYN_SENT..=MIB_TCP_STATE_LAST_ACK).contains(&st);
             if !is_active_state {
                 continue;
             }
 
+            let remote_ip6 = Ipv6Addr::from(row.uc_remote_addr);
+            let remote_port = decode_net_port(row.dw_remote_port);
+            let remote_zone = classify_ipv6_zone(remote_ip6);
+            let ep = format_ipv6_endpoint(remote_ip6, remote_port);
+
+            out_sockets.push(RawSocketRow {
+                is_tcp: true,
+                tcp_state: st,
+                pid,
+                local_port,
+                remote_port,
+                local_addr: format_ipv6_endpoint(local_ip6, local_port),
+                remote_addr: ep.clone(),
+                local_zone,
+                remote_zone,
+            });
+
             let info = map.entry(pid).or_default();
             info.total_conns = info.total_conns.saturating_add(1);
 
-            let ip6 = Ipv6Addr::from(row.uc_remote_addr);
-            let remote_port = decode_net_port(row.dw_remote_port);
-            let is_local_or_unspec = ip6.is_unspecified()
-                || ip6.is_loopback()
-                || ip6
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified());
+            let is_local_or_unspec =
+                matches!(remote_zone, NetZone::Localhost | NetZone::AnyInterface);
 
             if !is_local_or_unspec && remote_port > 0 {
-                let ep = if let Some(v4) = ip6.to_ipv4_mapped() {
-                    format!("{}:{}", v4, remote_port)
-                } else {
-                    format!("[{}]:{}", ip6, remote_port)
-                };
-                if st == MIB_TCP_STATE_ESTAB || st == MIB_TCP_STATE_SYN_SENT || st == MIB_TCP_STATE_SYN_RCVD {
+                if st == MIB_TCP_STATE_ESTAB
+                    || st == MIB_TCP_STATE_SYN_SENT
+                    || st == MIB_TCP_STATE_SYN_RCVD
+                {
                     info.ext_primary_conns = info.ext_primary_conns.saturating_add(1);
                     let pair = (pid, ep.clone());
                     let is_new = !prev_ext_set.contains(&pair);
@@ -1267,7 +1554,7 @@ fn collect_pid_network_map(
         }
     }
 
-    // 3. IPv4 UDP endpoints (non-loopback bound sockets)
+    // 3. IPv4 UDP endpoints
     if fill_iphlp_table(net_buf, |ptr, sz| unsafe {
         GetExtendedUdpTable(ptr, sz, 0, AF_INET, UDP_TABLE_OWNER_PID, 0)
     }) {
@@ -1285,6 +1572,21 @@ fn collect_pid_network_map(
                 continue;
             }
             let local_ip = Ipv4Addr::from(row.dw_local_addr.to_ne_bytes());
+            let local_port = decode_net_port(row.dw_local_port);
+            let local_zone = classify_ipv4_zone(local_ip);
+
+            out_sockets.push(RawSocketRow {
+                is_tcp: false,
+                tcp_state: 0,
+                pid,
+                local_port,
+                remote_port: 0,
+                local_addr: format!("{}:{}", local_ip, local_port),
+                remote_addr: "*:*".to_string(),
+                local_zone,
+                remote_zone: NetZone::AnyInterface,
+            });
+
             if !local_ip.is_loopback() {
                 let info = map.entry(pid).or_default();
                 info.total_conns = info.total_conns.saturating_add(1);
@@ -1292,7 +1594,7 @@ fn collect_pid_network_map(
         }
     }
 
-    // 4. IPv6 UDP endpoints (non-loopback bound sockets)
+    // 4. IPv6 UDP endpoints
     if fill_iphlp_table(net_buf, |ptr, sz| unsafe {
         GetExtendedUdpTable(ptr, sz, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0)
     }) {
@@ -1310,6 +1612,21 @@ fn collect_pid_network_map(
                 continue;
             }
             let local_ip6 = Ipv6Addr::from(row.uc_local_addr);
+            let local_port = decode_net_port(row.dw_local_port);
+            let local_zone = classify_ipv6_zone(local_ip6);
+
+            out_sockets.push(RawSocketRow {
+                is_tcp: false,
+                tcp_state: 0,
+                pid,
+                local_port,
+                remote_port: 0,
+                local_addr: format_ipv6_endpoint(local_ip6, local_port),
+                remote_addr: "*:*".to_string(),
+                local_zone,
+                remote_zone: NetZone::AnyInterface,
+            });
+
             if !local_ip6.is_loopback() {
                 let info = map.entry(pid).or_default();
                 info.total_conns = info.total_conns.saturating_add(1);
@@ -1319,6 +1636,174 @@ fn collect_pid_network_map(
 
     *prev_ext_set = curr_ext_set;
     map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_net_conn_entries(
+    ctx: &SharedContext,
+    raw_sockets: &[RawSocketRow],
+    listen_ports: &HashSet<(u32, u16)>,
+    pid_meta_by_pid: &HashMap<u32, (String, String)>,
+    conn_tracker: &mut HashMap<(String, u32, String, String), ConnTrackInfo>,
+    whitelist: &BTreeSet<String>,
+    sig_cache: &HashMap<String, (SignatureStatus, String)>,
+    now_tick_ms: u64,
+    idle_secs_now: u64,
+    idle_threshold_secs: u64,
+    is_initial_seed: bool,
+) -> (Vec<NetConnEntry>, usize, Vec<(u64, String, String)>) {
+    let mut entries = Vec::with_capacity(raw_sockets.len());
+    let mut next_tracker = HashMap::with_capacity(raw_sockets.len());
+    let mut seen_this_tick: HashSet<(String, u32, String, String)> =
+        HashSet::with_capacity(raw_sockets.len());
+    let mut notable_events: Vec<(u64, String, String)> = Vec::new();
+
+    for sock in raw_sockets {
+        let proto = if sock.is_tcp { "TCP" } else { "UDP" };
+        let key = (
+            proto.to_string(),
+            sock.pid,
+            sock.local_addr.clone(),
+            sock.remote_addr.clone(),
+        );
+        if !seen_this_tick.insert(key.clone()) {
+            continue;
+        }
+
+        let (track, is_brand_new) = if let Some(&existing) = conn_tracker.get(&key) {
+            (existing, false)
+        } else {
+            let info = ConnTrackInfo {
+                id: ctx.next_event_id(),
+                first_seen_ms: now_tick_ms,
+                idle_secs_when_opened: if is_initial_seed { 0 } else { idle_secs_now },
+                opened_during_monitoring: !is_initial_seed,
+            };
+            (info, !is_initial_seed)
+        };
+        next_tracker.insert(key, track);
+
+        let (process_name, exe_path) = if let Some((n, p)) = pid_meta_by_pid.get(&sock.pid) {
+            (n.clone(), p.clone())
+        } else if sock.pid == 4 {
+            ("System".to_string(), String::new())
+        } else {
+            let exe = query_process_exe_path(sock.pid);
+            let name = if !exe.is_empty() {
+                exe.rsplit(['\\', '/']).next().unwrap_or(&exe).to_string()
+            } else {
+                format!("PID {}", sock.pid)
+            };
+            (name, exe)
+        };
+
+        let (direction, zone) = if sock.is_tcp {
+            classify_tcp_direction_and_zone(
+                sock.tcp_state,
+                sock.pid,
+                sock.local_port,
+                sock.local_zone,
+                sock.remote_zone,
+                listen_ports,
+            )
+        } else {
+            (NetDirection::Listening, sock.local_zone)
+        };
+
+        let state_str = if sock.is_tcp {
+            tcp_state_label(sock.tcp_state).to_string()
+        } else {
+            "UDP".to_string()
+        };
+
+        let whitelisted = is_proc_whitelisted(whitelist, &process_name, &exe_path);
+        let is_unsigned = is_exe_unsigned_in_cache(sig_cache, &exe_path);
+        let is_non_sys = is_non_system_exe(&exe_path);
+
+        let _ = sock.remote_port;
+        let (alert, alert_reason_pl, alert_reason_en) = evaluate_net_conn_alert(
+            direction,
+            zone,
+            sock.pid,
+            is_non_sys,
+            is_unsigned,
+            whitelisted,
+            track.opened_during_monitoring,
+            track.idle_secs_when_opened,
+            idle_threshold_secs,
+        );
+
+        if is_brand_new && !whitelisted {
+            if direction == NetDirection::Inbound && zone != NetZone::Localhost {
+                notable_events.push((
+                    now_tick_ms,
+                    format!(
+                        "PRZYCHODZĄCE {} (PID {}) z {}",
+                        process_name, sock.pid, sock.remote_addr
+                    ),
+                    format!(
+                        "INBOUND {} (PID {}) from {}",
+                        process_name, sock.pid, sock.remote_addr
+                    ),
+                ));
+            } else if direction == NetDirection::Outbound
+                && zone == NetZone::External
+                && (track.idle_secs_when_opened >= idle_threshold_secs || is_unsigned)
+            {
+                notable_events.push((
+                    now_tick_ms,
+                    format!(
+                        "{} (PID {}) -> {}",
+                        process_name, sock.pid, sock.remote_addr
+                    ),
+                    format!(
+                        "{} (PID {}) -> {}",
+                        process_name, sock.pid, sock.remote_addr
+                    ),
+                ));
+            }
+        }
+
+        entries.push(NetConnEntry {
+            id: track.id,
+            protocol: proto.to_string(),
+            direction,
+            zone,
+            alert,
+            alert_reason_pl,
+            alert_reason_en,
+            pid: sock.pid,
+            process_name,
+            exe_path,
+            local_addr: sock.local_addr.clone(),
+            remote_addr: sock.remote_addr.clone(),
+            state_str,
+            first_seen_ms: track.first_seen_ms,
+            idle_secs_when_opened: track.idle_secs_when_opened,
+            is_unsigned,
+        });
+    }
+
+    *conn_tracker = next_tracker;
+
+    entries.sort_by(|a, b| {
+        b.alert
+            .cmp(&a.alert)
+            .then_with(|| {
+                (b.direction == NetDirection::Inbound)
+                    .cmp(&(a.direction == NetDirection::Inbound))
+            })
+            .then_with(|| (b.zone == NetZone::External).cmp(&(a.zone == NetZone::External)))
+            .then_with(|| b.first_seen_ms.cmp(&a.first_seen_ms))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+
+    let alerts_count = entries
+        .iter()
+        .filter(|e| e.alert >= NetAlertLevel::Warning)
+        .count();
+
+    (entries, alerts_count, notable_events)
 }
 
 fn build_top_processes(procs: &[Proc1sMetric]) -> Vec<ProcessSnap> {
@@ -1377,6 +1862,10 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
     let mut proc_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut net_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut if_fallback_buf: Vec<u8> = Vec::new();
+    let mut raw_sockets: Vec<RawSocketRow> = Vec::with_capacity(256);
+    let mut listen_ports: HashSet<(u32, u16)> = HashSet::with_capacity(64);
+    let mut conn_tracker: HashMap<(String, u32, String, String), ConnTrackInfo> =
+        HashMap::with_capacity(256);
 
     let mut meta_cache: HashMap<(u32, i64), CachedProcMeta> = HashMap::with_capacity(384);
     let mut prev_200ms: HashMap<(u32, i64), u64> = HashMap::with_capacity(384);
@@ -1386,13 +1875,22 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
     let mut prev_ext_endpoints: HashSet<(u32, String)> = HashSet::with_capacity(128);
 
     let mut epoch: u64 = 1;
+    let init_tick_ms = get_tick_ms();
     let initial_records = query_all_processes(&mut proc_buf);
-    let initial_net_map =
-        collect_pid_network_map(own_pid, &mut net_buf, &mut prev_ext_endpoints);
+    let initial_net_map = collect_network_snapshot(
+        own_pid,
+        &mut net_buf,
+        &mut prev_ext_endpoints,
+        &mut raw_sockets,
+        &mut listen_ports,
+    );
     let _ = sample_network_octets(&mut prev_if_octets, &mut if_fallback_buf);
     let mut prev_sys_times = query_system_times();
 
     let mut initial_metrics = Vec::with_capacity(initial_records.len());
+    let mut init_pid_meta: HashMap<u32, (String, String)> =
+        HashMap::with_capacity(initial_records.len());
+
     for rec in &initial_records {
         let key = (rec.pid, rec.create_time);
         if rec.pid != 0 && rec.pid != 4 && rec.pid != own_pid {
@@ -1409,6 +1907,7 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
                 },
             );
             let (name, exe_path) = resolve_proc_meta(&mut meta_cache, rec, epoch);
+            init_pid_meta.insert(rec.pid, (name.to_string(), exe_path.to_string()));
             let net_info = initial_net_map.get(&rec.pid);
             initial_metrics.push(Proc1sMetric {
                 pid: rec.pid,
@@ -1428,10 +1927,33 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
         }
     }
 
+    let (init_wl, init_sig_cache, init_idle_thresh) = {
+        let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.whitelist.clone(),
+            st.signature_cache.clone(),
+            st.config.idle_threshold_secs,
+        )
+    };
+    let (initial_conns, initial_alerts, _) = build_net_conn_entries(
+        &ctx,
+        &raw_sockets,
+        &listen_ports,
+        &init_pid_meta,
+        &mut conn_tracker,
+        &init_wl,
+        &init_sig_cache,
+        init_tick_ms,
+        0,
+        init_idle_thresh,
+        true,
+    );
     let initial_top = build_top_processes(&initial_metrics);
     {
         let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
         st.top_processes = initial_top;
+        st.net_connections = initial_conns;
+        st.net_alerts_count = initial_alerts;
         st.sysmon_alive = true;
     }
 
@@ -1487,6 +2009,8 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
                         exe_path: exe_path.to_string(),
                         last_active_tick_ms: now_tick_ms,
                         cpu_pct_instant,
+                        is_unsigned: false,
+                        is_non_system: is_non_system_exe(exe_path),
                     },
                 );
             }
@@ -1498,11 +2022,12 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
 
         if tick_counter % 5 != 0 {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.recent_cpu_active = build_recent_cpu_list(&recent_active_map, &st.whitelist);
+            st.recent_cpu_active =
+                build_recent_cpu_list(&recent_active_map, &st.whitelist, &st.signature_cache);
             continue;
         }
 
-        // Full 1-second telemetry & sudden spike detection
+        // Full 1-second telemetry, network connection audit & sudden spike detection
         let dt_1s = now_instant
             .duration_since(prev_1s_instant)
             .as_secs_f64()
@@ -1534,12 +2059,19 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
         let total_net_rx_bps = (delta_rx as f64 / dt_1s).round() as u64;
         let total_net_tx_bps = (delta_tx as f64 / dt_1s).round() as u64;
 
-        let pid_net_map =
-            collect_pid_network_map(own_pid, &mut net_buf, &mut prev_ext_endpoints);
+        let pid_net_map = collect_network_snapshot(
+            own_pid,
+            &mut net_buf,
+            &mut prev_ext_endpoints,
+            &mut raw_sockets,
+            &mut listen_ports,
+        );
         let now_ft = current_filetime_i64();
 
         let mut next_1s = HashMap::with_capacity(records.len());
         let mut metrics_1s = Vec::with_capacity(records.len());
+        let mut pid_meta_by_pid: HashMap<u32, (String, String)> =
+            HashMap::with_capacity(records.len());
         let mut total_disk_read_bps = 0u64;
         let mut total_disk_write_bps = 0u64;
 
@@ -1556,7 +2088,6 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
                     rec.other_bytes.saturating_sub(prev.other_bytes),
                 )
             } else if rec.create_time > 0 && now_ft.saturating_sub(rec.create_time) <= 25_000_000 {
-                // Newly spawned within ~2.5s: lifetime counters represent this window's burst.
                 (
                     rec.cpu_ticks.min(avail_1s_ticks as u64),
                     rec.read_bytes,
@@ -1586,6 +2117,7 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
             total_disk_write_bps = total_disk_write_bps.saturating_add(disk_write_bps);
 
             let (name, exe_path) = resolve_proc_meta(&mut meta_cache, rec, epoch);
+            pid_meta_by_pid.insert(rec.pid, (name.to_string(), exe_path.to_string()));
             let net_info = pid_net_map.get(&rec.pid);
 
             metrics_1s.push(Proc1sMetric {
@@ -1606,7 +2138,6 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
         }
         prev_1s = next_1s;
 
-        // Prune stale metadata entries not seen in recent epochs
         meta_cache.retain(|_, v| epoch.saturating_sub(v.last_seen_epoch) <= 10);
 
         let armed_now = ctx.armed_since_tick_ms.load(Ordering::Relaxed);
@@ -1615,10 +2146,82 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
             last_armed_ms = armed_now;
         }
 
-        let (cfg, whitelist_snap) = {
+        // Lazily verify up to 2 uncached external/listening/active non-system exe paths per second
+        // outside the state lock so idle CPU overhead stays near 0.00%.
+        let paths_to_verify: Vec<String> = {
             let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.config.clone(), st.whitelist.clone())
+            let mut candidates: Vec<String> = Vec::with_capacity(2);
+            for sock in &raw_sockets {
+                if candidates.len() >= 2 {
+                    break;
+                }
+                let interesting = sock.remote_zone == NetZone::External
+                    || sock.local_zone == NetZone::AnyInterface
+                    || listen_ports.contains(&(sock.pid, sock.local_port));
+                if !interesting {
+                    continue;
+                }
+                if let Some((_, exe)) = pid_meta_by_pid.get(&sock.pid) {
+                    if !exe.is_empty() {
+                        let lower = exe.to_ascii_lowercase();
+                        if !st.signature_cache.contains_key(&lower)
+                            && !candidates
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(exe.as_str()))
+                        {
+                            candidates.push(exe.clone());
+                        }
+                    }
+                }
+            }
+            if candidates.len() < 2 {
+                for r in recent_active_map.values() {
+                    if candidates.len() >= 2 {
+                        break;
+                    }
+                    if r.is_non_system && !r.exe_path.is_empty() {
+                        let lower = r.exe_path.to_ascii_lowercase();
+                        if !st.signature_cache.contains_key(&lower)
+                            && !candidates
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(r.exe_path.as_str()))
+                        {
+                            candidates.push(r.exe_path.clone());
+                        }
+                    }
+                }
+            }
+            candidates
         };
+
+        for path in paths_to_verify {
+            let _ = crate::audit::lookup_or_verify_signature(&ctx, &path);
+        }
+
+        let (cfg, whitelist_snap, sig_cache_snap) = {
+            let st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                st.config.clone(),
+                st.whitelist.clone(),
+                st.signature_cache.clone(),
+            )
+        };
+
+        let idle_secs = ctx.current_idle_secs(now_tick_ms);
+        let (net_connections, net_alerts_count, notable_net_events) = build_net_conn_entries(
+            &ctx,
+            &raw_sockets,
+            &listen_ports,
+            &pid_meta_by_pid,
+            &mut conn_tracker,
+            &whitelist_snap,
+            &sig_cache_snap,
+            now_tick_ms,
+            idle_secs,
+            cfg.idle_threshold_secs,
+            false,
+        );
+
         let emit_events = !ctx.paused.load(Ordering::Relaxed);
         let pending_spikes = detector.evaluate_1s(
             now_tick_ms,
@@ -1632,7 +2235,6 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
         );
 
         let top_processes = build_top_processes(&metrics_1s);
-        let idle_secs = ctx.current_idle_secs(now_tick_ms);
         let ts_str = if !pending_spikes.is_empty() {
             local_timestamp_hms_ms()
         } else {
@@ -1659,8 +2261,20 @@ fn sysmon_loop(ctx: Arc<SharedContext>) {
 
         {
             let mut st = ctx.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.recent_cpu_active = build_recent_cpu_list(&recent_active_map, &st.whitelist);
+            st.recent_cpu_active =
+                build_recent_cpu_list(&recent_active_map, &st.whitelist, &st.signature_cache);
             st.top_processes = top_processes;
+            st.net_connections = net_connections;
+            st.net_alerts_count = net_alerts_count;
+
+            if emit_events && !notable_net_events.is_empty() {
+                for ev in notable_net_events {
+                    st.recent_net_activity.push_front(ev);
+                }
+                while st.recent_net_activity.len() > MAX_RECENT_NET_ACTIVITY {
+                    st.recent_net_activity.pop_back();
+                }
+            }
 
             st.summary.total_cpu_pct = total_cpu_pct;
             st.summary.total_disk_read_bps = total_disk_read_bps;
@@ -1801,12 +2415,10 @@ mod tests {
         let empty_wl = BTreeSet::new();
         let mut det = SpikeDetector::new();
 
-        // Tick 1: initial seed at calm 0.4% CPU -> no spike
         let p0 = [make_proc(1234, "agent.exe", 0.4, 0, 0, 0, 0, 0, "")];
         let s0 = det.evaluate_1s(1000, 1.0, 0, 0, &p0, &cfg, &empty_wl, true);
         assert!(s0.is_empty());
 
-        // Tick 2: sudden jump to 14.5% (>= 6.0% threshold) -> emits CPU spike
         let p1 = [make_proc(1234, "agent.exe", 14.5, 0, 0, 0, 0, 0, "")];
         let s1 = det.evaluate_1s(2000, 16.0, 0, 0, &p1, &cfg, &empty_wl, true);
         assert_eq!(s1.len(), 1);
@@ -1824,18 +2436,15 @@ mod tests {
         );
         assert!(s1[0].details_en.contains("surge"));
 
-        // Tick 3 (1s later, within 5s cooldown): 15.0% (< 1.5x of 14.5%) is suppressed
         let p2 = [make_proc(1234, "agent.exe", 15.0, 0, 0, 0, 0, 0, "")];
         let s2 = det.evaluate_1s(3000, 16.0, 0, 0, &p2, &cfg, &empty_wl, true);
         assert!(s2.is_empty(), "cooldown should suppress similar spike");
 
-        // Tick 4 (still within 5s cooldown, but jumps >= 1.5x to 25.0%): allowed through!
         let p3 = [make_proc(1234, "agent.exe", 25.0, 0, 0, 0, 0, 0, "")];
         let s3 = det.evaluate_1s(4000, 26.0, 0, 0, &p3, &cfg, &empty_wl, true);
         assert_eq!(s3.len(), 1);
         assert_eq!(s3[0].kind, SpikeKind::Cpu);
 
-        // Brand-new transient process spawning during active monitoring immediately triggers on 1st second
         let p4 = [
             make_proc(1234, "agent.exe", 0.5, 0, 0, 0, 0, 0, ""),
             make_proc(9999, "transient_task.exe", 11.2, 0, 0, 0, 0, 0, ""),
@@ -1851,7 +2460,6 @@ mod tests {
         let empty_wl = BTreeSet::new();
         let mut det = SpikeDetector::new();
 
-        // Seed calm baseline
         let calm = [
             make_proc(200, "bg.exe", 0.1, 2048, 0, 0, 0, 0, ""),
             make_proc(300, "cloud_sync.exe", 0.2, 0, 0, 512, 1, 0, "47.88.12.34:443"),
@@ -1860,7 +2468,6 @@ mod tests {
             .evaluate_1s(1000, 1.0, 1024, 512, &calm, &cfg, &empty_wl, true)
             .is_empty());
 
-        // Sudden disk burst on PID 200 (2 MB/s R + 1 MB/s W) & network burst (250 KB/s DL + 80 KB/s UL)
         let burst = [
             make_proc(200, "bg.exe", 1.2, 2 * 1024 * 1024, 1024 * 1024, 0, 0, 0, ""),
             make_proc(
@@ -1903,7 +2510,6 @@ mod tests {
 
         let mut det = SpikeDetector::new();
 
-        // Tick 1: seed baseline
         let seed = [
             make_proc(101, "TrustedRender.exe", 0.2, 0, 0, 0, 0, 0, ""),
             make_proc(102, "steam.exe", 0.3, 0, 0, 512, 1, 0, "155.133.248.10:443"),
@@ -1913,8 +2519,6 @@ mod tests {
             .evaluate_1s(1000, 1.0, 1024, 512, &seed, &cfg, &wl, true)
             .is_empty());
 
-        // Tick 2: Whitelisted TrustedRender.exe spikes CPU (45%) & Disk (10 MB/s),
-        // and whitelisted steam.exe drives a 400 KB/s network burst alone -> ZERO spikes emitted!
         let wl_only_burst = [
             make_proc(
                 101,
@@ -1956,8 +2560,6 @@ mod tests {
             spikes_wl
         );
 
-        // Tick 3: Non-whitelisted rogue_helper.exe spikes CPU (18%), Disk (2 MB/s), and Network
-        // alongside whitelisted steam.exe -> spikes MUST fire strictly for rogue_helper.exe!
         let mixed_burst = [
             make_proc(
                 101,
@@ -2018,9 +2620,19 @@ mod tests {
     }
 
     #[test]
-    fn test_whitelist_recent_cpu_excluded_but_top_processes_kept() {
+    fn test_whitelist_recent_cpu_excluded_and_unsigned_flags_populated() {
         let mut wl = BTreeSet::new();
         wl.insert(normalize_process_key("ffmpeg.exe"));
+
+        let mut sig_cache = HashMap::new();
+        sig_cache.insert(
+            r"c:\app\auto_clicker.exe".to_string(),
+            (SignatureStatus::NotSigned, String::new()),
+        );
+        sig_cache.insert(
+            r"c:\windows\system32\svchost.exe".to_string(),
+            (SignatureStatus::Valid, "Microsoft Windows".to_string()),
+        );
 
         let mut recent_map = HashMap::new();
         recent_map.insert(
@@ -2031,6 +2643,8 @@ mod tests {
                 exe_path: "C:\\Tools\\ffmpeg.exe".to_string(),
                 last_active_tick_ms: 5000,
                 cpu_pct_instant: 35.0,
+                is_unsigned: false,
+                is_non_system: true,
             },
         );
         recent_map.insert(
@@ -2040,14 +2654,33 @@ mod tests {
                 name: "auto_clicker.exe".to_string(),
                 exe_path: "C:\\App\\auto_clicker.exe".to_string(),
                 last_active_tick_ms: 5000,
-                cpu_pct_instant: 2.5,
+                cpu_pct_instant: 0.4,
+                is_unsigned: false,
+                is_non_system: false,
+            },
+        );
+        recent_map.insert(
+            503,
+            RecentCpuActive {
+                pid: 503,
+                name: "svchost.exe".to_string(),
+                exe_path: "C:\\Windows\\System32\\svchost.exe".to_string(),
+                last_active_tick_ms: 5000,
+                cpu_pct_instant: 9.0,
+                is_unsigned: false,
+                is_non_system: true,
             },
         );
 
-        let filtered_recent = build_recent_cpu_list(&recent_map, &wl);
-        assert_eq!(filtered_recent.len(), 1);
+        let filtered_recent = build_recent_cpu_list(&recent_map, &wl, &sig_cache);
+        assert_eq!(filtered_recent.len(), 2);
+        // Unsigned non-system process must sort above higher-CPU signed System32 service!
         assert_eq!(filtered_recent[0].pid, 502);
-        assert_eq!(filtered_recent[0].name, "auto_clicker.exe");
+        assert!(filtered_recent[0].is_unsigned);
+        assert!(filtered_recent[0].is_non_system);
+        assert_eq!(filtered_recent[1].pid, 503);
+        assert!(!filtered_recent[1].is_unsigned);
+        assert!(!filtered_recent[1].is_non_system);
 
         let metrics = [
             make_proc(501, "ffmpeg.exe", 35.0, 0, 0, 0, 0, 0, ""),
@@ -2057,6 +2690,168 @@ mod tests {
         assert_eq!(top.len(), 2);
         assert!(top.iter().any(|p| p.pid == 501 && p.name == "ffmpeg.exe"));
         assert!(top.iter().any(|p| p.pid == 502 && p.name == "auto_clicker.exe"));
+    }
+
+    #[test]
+    fn test_ip_zones_directions_and_network_alert_rules() {
+        // 1. IPv4 & IPv6 Zone classification
+        assert_eq!(
+            classify_ipv4_zone(Ipv4Addr::new(0, 0, 0, 0)),
+            NetZone::AnyInterface
+        );
+        assert_eq!(
+            classify_ipv4_zone(Ipv4Addr::new(127, 0, 0, 1)),
+            NetZone::Localhost
+        );
+        assert_eq!(
+            classify_ipv4_zone(Ipv4Addr::new(192, 168, 1, 45)),
+            NetZone::Lan
+        );
+        assert_eq!(classify_ipv4_zone(Ipv4Addr::new(10, 0, 0, 5)), NetZone::Lan);
+        assert_eq!(
+            classify_ipv4_zone(Ipv4Addr::new(172, 20, 1, 9)),
+            NetZone::Lan
+        );
+        assert_eq!(
+            classify_ipv4_zone(Ipv4Addr::new(203, 0, 113, 42)),
+            NetZone::External
+        );
+
+        assert_eq!(classify_ipv6_zone(Ipv6Addr::UNSPECIFIED), NetZone::AnyInterface);
+        assert_eq!(classify_ipv6_zone(Ipv6Addr::LOCALHOST), NetZone::Localhost);
+        assert_eq!(
+            classify_ipv6_zone("fe80::1".parse().unwrap()),
+            NetZone::Lan
+        );
+        assert_eq!(
+            classify_ipv6_zone("fd00::1234".parse().unwrap()),
+            NetZone::Lan
+        );
+        assert_eq!(
+            classify_ipv6_zone("2606:4700:4700::1111".parse().unwrap()),
+            NetZone::External
+        );
+
+        // 2. Direction classification (Inbound vs Outbound vs Listening)
+        let mut listen_set = HashSet::new();
+        listen_set.insert((6420u32, 5985u16));
+
+        assert_eq!(
+            classify_tcp_direction_and_zone(
+                MIB_TCP_STATE_LISTEN,
+                6420,
+                5985,
+                NetZone::AnyInterface,
+                NetZone::AnyInterface,
+                &listen_set,
+            ),
+            (NetDirection::Listening, NetZone::AnyInterface)
+        );
+        assert_eq!(
+            classify_tcp_direction_and_zone(
+                MIB_TCP_STATE_ESTAB,
+                6420,
+                5985,
+                NetZone::Lan,
+                NetZone::Lan,
+                &listen_set,
+            ),
+            (NetDirection::Inbound, NetZone::Lan)
+        );
+        // Loopback connection to local listener stays Outbound/Localhost (not a remote Inbound alert)
+        assert_eq!(
+            classify_tcp_direction_and_zone(
+                MIB_TCP_STATE_ESTAB,
+                6420,
+                5985,
+                NetZone::Localhost,
+                NetZone::Localhost,
+                &listen_set,
+            ),
+            (NetDirection::Outbound, NetZone::Localhost)
+        );
+        assert_eq!(
+            classify_tcp_direction_and_zone(
+                MIB_TCP_STATE_ESTAB,
+                4812,
+                54190,
+                NetZone::Lan,
+                NetZone::External,
+                &listen_set,
+            ),
+            (NetDirection::Outbound, NetZone::External)
+        );
+
+        // 3. Alert level rules + whitelist suppression
+        let (lvl_high, pl_high, en_high) = evaluate_net_conn_alert(
+            NetDirection::Inbound,
+            NetZone::Lan,
+            6420,
+            true,
+            true,
+            false,
+            true,
+            120,
+            15,
+        );
+        assert_eq!(lvl_high, NetAlertLevel::High);
+        assert!(pl_high.contains("Przychodzące"));
+        assert!(en_high.contains("Inbound"));
+
+        // Whitelisted Inbound gets NetAlertLevel::None
+        let (lvl_wl, _, _) = evaluate_net_conn_alert(
+            NetDirection::Inbound,
+            NetZone::External,
+            6420,
+            true,
+            true,
+            true,
+            true,
+            120,
+            15,
+        );
+        assert_eq!(lvl_wl, NetAlertLevel::None);
+
+        // Outbound External opened during idle -> Warning
+        let (lvl_idle_ext, _, _) = evaluate_net_conn_alert(
+            NetDirection::Outbound,
+            NetZone::External,
+            4812,
+            false,
+            false,
+            false,
+            true,
+            45,
+            15,
+        );
+        assert_eq!(lvl_idle_ext, NetAlertLevel::Warning);
+
+        // Unsigned AnyInterface listener -> Warning; Signed non-System32 AnyInterface listener -> Info
+        let (lvl_unsigned_listen, _, _) = evaluate_net_conn_alert(
+            NetDirection::Listening,
+            NetZone::AnyInterface,
+            6420,
+            true,
+            true,
+            false,
+            false,
+            0,
+            15,
+        );
+        assert_eq!(lvl_unsigned_listen, NetAlertLevel::Warning);
+
+        let (lvl_info_listen, _, _) = evaluate_net_conn_alert(
+            NetDirection::Listening,
+            NetZone::AnyInterface,
+            5540,
+            true,
+            false,
+            false,
+            false,
+            0,
+            15,
+        );
+        assert_eq!(lvl_info_listen, NetAlertLevel::Info);
     }
 
     #[test]
